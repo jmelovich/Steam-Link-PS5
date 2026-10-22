@@ -43,6 +43,11 @@ namespace
 {
 constexpr char device_name[] = "PS5";
 constexpr int k_max_hosts = 8;
+// Our socket is on an ephemeral port, so a PC is only found by answering one of our
+// broadcasts: keep sending them, or a Steam started after the app is never seen.
+constexpr std::uint32_t k_discovery_interval_ms = 2000;
+// No PC found for this long: rebuild the client (its socket may have died).
+constexpr std::uint64_t k_discovery_restart_ms = 30000;
 
 std::uint64_t now_ms()
 {
@@ -917,15 +922,28 @@ void *flow_thread(void *)
         IHS_ClientSetDiscoveryCallbacks(client, &discovery, &flow);
         IHS_ClientSetAuthorizationCallbacks(client, &authorization, &flow);
         IHS_ClientSetStreamingCallbacks(client, &streaming, &flow);
-        if (!IHS_ClientStartDiscovery(client, 0))
+        if (!IHS_ClientStartDiscovery(client, k_discovery_interval_ms))
             slp::log("discovery failed to start: %s", IHS_ClientError(client));
 
         // The launcher picks a host (Cross, or the auto-connect countdown).
+        const std::uint64_t looking_since = now_ms();
         for (;;)
         {
             const int index = status.connect_request.load();
+            if (index < 0 && now_ms() - looking_since > k_discovery_restart_ms)
+            {
+                std::lock_guard lock{status.mutex};
+                if (status.host_count == 0)
+                {
+                    slp::log("no PC found in %llu s, restarting discovery",
+                             static_cast<unsigned long long>(k_discovery_restart_ms / 1000));
+                    IHS_ClientStop(client);
+                    break;
+                }
+            }
             if (index >= 0)
             {
+                IHS_ClientStopDiscovery(client);
                 {
                     std::lock_guard lock{status.mutex};
                     flow.host = status.hosts[index].info;
