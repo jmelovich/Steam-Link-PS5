@@ -19,8 +19,11 @@ if [ -z "$compiler" ]; then
     exit 2
 fi
 
+# -march=znver2 is what the ps5 target defaults to (the console's CPU is Zen 2); spelled
+# out because the colour convert and the blit depend on AVX2 and must not lose it to a
+# different Clang's default (src/pixel_convert.hpp refuses to build without it).
 set -- \
-    -target x86_64-sie-ps5 \
+    -target x86_64-sie-ps5 -march=znver2 \
     -fvisibility-nodllstorageclass=default \
     -isysroot "$sdk_root" \
     -isystem "$sdk_root/target/include/c++/v1" \

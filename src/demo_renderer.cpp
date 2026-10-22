@@ -16,8 +16,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <immintrin.h>
 #include <memory>
 #include <new>
+#include <pthread.h>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -270,17 +272,28 @@ void notify(std::string_view message) noexcept
 }
 
 // The frame buffer is tiled in 128x128-pixel blocks of 64 KiB (the 64KB_R_X swizzle): the
-// pixel's place inside its block is the XOR pattern below, and the blocks run in rows of
-// ceil(width / 128). Only that row length depends on the frame size.
+// pixel's place inside its block is the XOR of the x and y patterns below, and the blocks
+// run in rows of ceil(width / 128). Only that row length depends on the frame size.
+//
+// The low six bits are (y & 3) * 16 + (x & 3) * 4 and nothing else feeds them, so each
+// 64-byte line holds a 4x4-pixel quad, row by row; the scaler leans on that.
+[[nodiscard]] constexpr std::uint32_t tile_x_bits(unsigned x) noexcept
+{
+    return ((x << 2) & 0xcU) ^ ((x << 5) & 0x380U) ^ ((x << 4) & 0x400U) ^ ((x << 6) & 0x800U) ^
+           ((x << 9) & 0xa000U);
+}
+
+[[nodiscard]] constexpr std::uint32_t tile_y_bits(unsigned y) noexcept
+{
+    return ((y << 4) & 0x70U) ^ ((y << 5) & 0xf00U) ^ ((y << 9) & 0x1000U) ^ ((y << 8) & 0x4000U);
+}
+
 [[nodiscard]] constexpr std::size_t tiled_byte_offset(unsigned x, unsigned y,
                                                       unsigned blocks_per_row) noexcept
 {
-    const std::uint32_t offset = ((y << 4) & 0x70U) ^ ((y << 5) & 0xf00U) ^ ((y << 9) & 0x1000U) ^
-                                 ((y << 8) & 0x4000U) ^ ((x << 2) & 0xcU) ^ ((x << 5) & 0x380U) ^
-                                 ((x << 4) & 0x400U) ^ ((x << 6) & 0x800U) ^ ((x << 9) & 0xa000U);
     const std::uint32_t block_index = (y >> 7) * blocks_per_row + (x >> 7);
 
-    return (static_cast<std::size_t>(block_index) << 16) + offset;
+    return (static_cast<std::size_t>(block_index) << 16) + (tile_x_bits(x) ^ tile_y_bits(y));
 }
 
 // Bytes of one tiled frame, edge blocks included.
@@ -305,11 +318,234 @@ void flush_range(void *address, std::size_t length) noexcept
         __asm__ volatile("clflush (%0)" : : "r"(at) : "memory");
     __asm__ volatile("mfence" ::: "memory");
 }
+
+// ---- the scaled blit -------------------------------------------------------------------
+// The frame buffers are write-combined memory: stores skip the cache and are gathered per
+// 64-byte line, which goes out in one burst when it is complete, or piecemeal when its
+// combining buffer is wanted for another line. A line is a 4x4-pixel quad (see
+// tile_x_bits), so drawing the picture a row at a time gives every line a quarter of its
+// bytes per visit, and each visit leaves as a partial write. The blit instead writes quad
+// by quad, each line whole and at once, with every address from per-column tables, and
+// splits the quad rows across a small pool of persistent threads.
+//
+// Not done: converting a picture that already matches the output size straight into the
+// tiled frame buffer, which would drop this pass altogether. The decoder's jitter buffer
+// holds RGBA pictures and the presenter shows one per refresh, deduplicated per frame
+// buffer; converting into the frame buffer would need one registered display buffer per
+// jitter-buffer slot (33 MB each at 2160p) and a FIFO of buffer indices instead of
+// pictures. With this blit down to a few milliseconds that redesign is not worth it yet.
+
+struct BlitJob
+{
+    std::uint8_t *frame;
+    const std::uint32_t *source;
+    unsigned source_width;
+    unsigned x0, x1, y0, y1; // the destination rectangle, [x0, x1) x [y0, y1)
+    unsigned blocks_per_row;
+    const std::uint32_t *source_column; // per destination column from x0: its source column
+    const std::uint32_t *source_row;    // per destination row from y0: its source row
+    const std::uint32_t *quad_x_bits;   // per quad column from x0 / 4: block column + x bits
+    bool unscaled_x;                    // source_column[i] == i: copy, do not pick
+    unsigned first_quad_row, quad_rows;
+    unsigned bands;
+};
+
+void blit_quad_rows(const BlitJob &job, unsigned first, unsigned end) noexcept
+{
+    const unsigned first_quad_column = job.x0 >> 2;
+    const unsigned end_quad_column = (job.x1 + 3) >> 2;
+    for (unsigned quad_row = first; quad_row < end; ++quad_row)
+    {
+        const unsigned top = quad_row << 2;
+        const std::uint32_t *lines[4];
+        bool whole_rows = true;
+        for (unsigned row = 0; row < 4; ++row)
+        {
+            const unsigned y = top + row;
+            if (y >= job.y0 && y < job.y1)
+            {
+                lines[row] = job.source + static_cast<std::size_t>(job.source_row[y - job.y0]) *
+                                              job.source_width;
+            }
+            else
+            {
+                lines[row] = nullptr;
+                whole_rows = false;
+            }
+        }
+        std::uint8_t *const row_base =
+            job.frame + (static_cast<std::size_t>((top >> 7) * job.blocks_per_row) << 16);
+        const std::uint32_t y_bits = tile_y_bits(top);
+        for (unsigned quad_column = first_quad_column; quad_column < end_quad_column; ++quad_column)
+        {
+            const unsigned left = quad_column << 2;
+            auto *line = reinterpret_cast<std::uint32_t *>(
+                row_base + (job.quad_x_bits[quad_column - first_quad_column] ^ y_bits));
+            if (whole_rows && left >= job.x0 && left + 4 <= job.x1)
+            {
+                // The whole line, in four 16-byte stores back to back.
+                const unsigned column = left - job.x0;
+                if (job.unscaled_x)
+                {
+                    for (unsigned row = 0; row < 4; ++row)
+                        _mm_store_si128(reinterpret_cast<__m128i *>(line + row * 4),
+                                        _mm_loadu_si128(reinterpret_cast<const __m128i *>(
+                                            lines[row] + column)));
+                }
+                else
+                {
+                    const std::uint32_t s0 = job.source_column[column];
+                    const std::uint32_t s1 = job.source_column[column + 1];
+                    const std::uint32_t s2 = job.source_column[column + 2];
+                    const std::uint32_t s3 = job.source_column[column + 3];
+                    for (unsigned row = 0; row < 4; ++row)
+                    {
+                        const std::uint32_t *source = lines[row];
+                        _mm_store_si128(reinterpret_cast<__m128i *>(line + row * 4),
+                                        _mm_set_epi32(static_cast<int>(source[s3]),
+                                                      static_cast<int>(source[s2]),
+                                                      static_cast<int>(source[s1]),
+                                                      static_cast<int>(source[s0])));
+                    }
+                }
+                continue;
+            }
+            // A quad on the rectangle's edge: only the pixels inside it.
+            for (unsigned row = 0; row < 4; ++row)
+            {
+                if (lines[row] == nullptr)
+                    continue;
+                for (unsigned x = left; x < left + 4; ++x)
+                {
+                    if (x >= job.x0 && x < job.x1)
+                        line[row * 4 + (x & 3U)] = lines[row][job.source_column[x - job.x0]];
+                }
+            }
+        }
+    }
+}
+
+// One band of the job's quad rows. The stores are drained before the band is reported done:
+// a write-combined store is not ordered with the unlock that hands the frame on.
+void blit_band(const BlitJob &job, unsigned band) noexcept
+{
+    const unsigned per_band = (job.quad_rows + job.bands - 1) / job.bands;
+    const unsigned first = per_band * band;
+    if (first < job.quad_rows)
+    {
+        const unsigned end = first + per_band < job.quad_rows ? first + per_band : job.quad_rows;
+        blit_quad_rows(job, job.first_quad_row + first, job.first_quad_row + end);
+    }
+    __asm__ volatile("sfence" ::: "memory");
+}
+
+// The presenting thread takes band 0 and these threads the rest. Persistent: a job is a
+// generation bump, the same pattern as the decoder's convert pool (video.cpp). Four, as the
+// convert's workers may be busy with the next picture meanwhile and a title's threads share
+// 13 cores.
+constexpr unsigned blit_helpers = 4;
+// Below this many pixels the hand-off costs more than it saves.
+constexpr unsigned parallel_blit_pixels = 256 * 1024;
+
+struct BlitPool
+{
+    pthread_t threads[blit_helpers]{};
+    unsigned started = 0;
+    bool tried = false;
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t done = PTHREAD_COND_INITIALIZER;
+    std::uint64_t generation = 0;
+    unsigned pending = 0;
+    BlitJob job{};
+};
+BlitPool blit_pool;
+
+void *blit_worker(void *argument)
+{
+    const auto band = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(argument));
+    std::uint64_t seen = 0;
+    for (;;)
+    {
+        pthread_mutex_lock(&blit_pool.mutex);
+        while (blit_pool.generation == seen)
+            pthread_cond_wait(&blit_pool.wake, &blit_pool.mutex);
+        seen = blit_pool.generation;
+        const BlitJob job = blit_pool.job;
+        pthread_mutex_unlock(&blit_pool.mutex);
+        blit_band(job, band);
+        pthread_mutex_lock(&blit_pool.mutex);
+        if (--blit_pool.pending == 0)
+            pthread_cond_signal(&blit_pool.done);
+        pthread_mutex_unlock(&blit_pool.mutex);
+    }
+}
+
+void blit_pool_start() noexcept
+{
+    if (blit_pool.tried)
+        return;
+    blit_pool.tried = true;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, 64 * 1024);
+    // A helper that fails to start leaves its band to the others.
+    while (blit_pool.started < blit_helpers &&
+           pthread_create(&blit_pool.threads[blit_pool.started], &attributes, blit_worker,
+                          reinterpret_cast<void *>(std::uintptr_t{blit_pool.started + 1})) == 0)
+        ++blit_pool.started;
+    pthread_attr_destroy(&attributes);
+    slp::log("video out: blit pool of %u threads", blit_pool.started + 1);
+}
+
+void blit_run(BlitJob job) noexcept
+{
+    if (job.quad_rows == 0)
+        return;
+    const bool parallel = (job.x1 - job.x0) * (job.y1 - job.y0) >= parallel_blit_pixels;
+    if (parallel)
+        blit_pool_start();
+    job.bands = parallel ? blit_pool.started + 1 : 1;
+    if (job.bands == 1)
+    {
+        blit_band(job, 0);
+        return;
+    }
+    pthread_mutex_lock(&blit_pool.mutex);
+    blit_pool.job = job;
+    blit_pool.pending = blit_pool.started;
+    ++blit_pool.generation;
+    pthread_cond_broadcast(&blit_pool.wake);
+    pthread_mutex_unlock(&blit_pool.mutex);
+    blit_band(job, 0);
+    pthread_mutex_lock(&blit_pool.mutex);
+    while (blit_pool.pending > 0)
+        pthread_cond_wait(&blit_pool.done, &blit_pool.mutex);
+    pthread_mutex_unlock(&blit_pool.mutex);
+}
 } // namespace
 
 Canvas detail::make_canvas(std::uint32_t *pixels, Size size) noexcept
 {
     return Canvas{pixels, size.width, size.height, tiled_bytes(size)};
+}
+
+void Canvas::mark(unsigned x, unsigned y, unsigned width, unsigned height) noexcept
+{
+    // The blocks from the rectangle's first to its last, in memory order: every block it
+    // touches lies between the two.
+    const std::size_t begin = static_cast<std::size_t>((y >> 7) * blocks_per_row_ + (x >> 7)) << 16;
+    const std::size_t end = static_cast<std::size_t>(((y + height - 1) >> 7) * blocks_per_row_ +
+                                                     ((x + width - 1) >> 7) + 1)
+                            << 16;
+    if (dirty_end_ <= dirty_begin_)
+    {
+        dirty_begin_ = begin;
+        dirty_end_ = end;
+        return;
+    }
+    dirty_begin_ = begin < dirty_begin_ ? begin : dirty_begin_;
+    dirty_end_ = end > dirty_end_ ? end : dirty_end_;
 }
 
 void Canvas::put(unsigned x, unsigned y, std::uint32_t value) noexcept
@@ -323,9 +559,11 @@ void Canvas::fill(unsigned x, unsigned y, unsigned width, unsigned height, Color
     if (x >= width_ || y >= height_)
         return;
 
-    drawn_ = true;
     const unsigned right = width > width_ - x ? width_ : x + width;
     const unsigned bottom = height > height_ - y ? height_ : y + height;
+    if (right == x || bottom == y)
+        return;
+    mark(x, y, right - x, bottom - y);
     for (unsigned row = y; row < bottom; ++row)
     {
         for (unsigned column = x; column < right; ++column)
@@ -338,7 +576,8 @@ void Canvas::clear(Color color) noexcept
     // Every pixel gets the same value, so the tiling does not matter: fill the whole buffer
     // front to back (the padding in the edge blocks too), which the write-combined frame
     // buffer takes far faster than the swizzled per-pixel stores.
-    drawn_ = true;
+    dirty_begin_ = 0;
+    dirty_end_ = bytes_;
     const auto value = static_cast<std::uint32_t>(color);
     const std::size_t count = bytes_ / sizeof(std::uint32_t);
     for (std::size_t index = 0; index < count; ++index)
@@ -353,8 +592,17 @@ void Canvas::rectangle(unsigned x, unsigned y, unsigned width, unsigned height,
 
 void Canvas::circle(unsigned center_x, unsigned center_y, unsigned radius, Color color) noexcept
 {
+    {
+        // The circle's bounding box, clipped to the frame.
+        const unsigned left = center_x > radius ? center_x - radius : 0;
+        const unsigned top = center_y > radius ? center_y - radius : 0;
+        const unsigned right = center_x + radius + 1 < width_ ? center_x + radius + 1 : width_;
+        const unsigned bottom = center_y + radius + 1 < height_ ? center_y + radius + 1 : height_;
+        if (left >= right || top >= bottom)
+            return;
+        mark(left, top, right - left, bottom - top);
+    }
     const int signed_radius = static_cast<int>(radius);
-    drawn_ = true;
     for (int y = -signed_radius; y <= signed_radius; ++y)
     {
         for (int x = -signed_radius; x <= signed_radius; ++x)
@@ -413,46 +661,46 @@ void Canvas::text(unsigned x, unsigned y, std::string_view value, unsigned scale
 void Canvas::blit(const std::uint32_t *source, unsigned source_width, unsigned source_height,
                   unsigned x, unsigned y) noexcept
 {
-    if (source == nullptr || x >= width_ || y >= height_)
-        return;
-    drawn_ = true;
-    const unsigned columns = source_width > width_ - x ? width_ - x : source_width;
-    const unsigned rows = source_height > height_ - y ? height_ - y : source_height;
-    // The frame buffer is tiled (see tiled_byte_offset): every pixel goes through the
-    // same addressing the shape and text drawing uses. A linear row copy scrambles.
-    for (unsigned row = 0; row < rows; ++row)
-    {
-        const std::uint32_t *line = source + static_cast<std::size_t>(row) * source_width;
-        for (unsigned column = 0; column < columns; ++column)
-            put(x + column, y + row, line[column]);
-    }
+    // The frame buffer is tiled (see tiled_byte_offset), so this is the scaler at 1:1, which
+    // copies whole quads when the sizes match.
+    blit_scaled(source, source_width, source_height, x, y, source_width, source_height);
 }
 
 void Canvas::blit_scaled(const std::uint32_t *source, unsigned source_width, unsigned source_height,
                          unsigned dst_x, unsigned dst_y, unsigned dst_width, unsigned dst_height) noexcept
 {
-    if (source == nullptr || source_width == 0 || source_height == 0 || dst_width == 0 || dst_height == 0)
+    if (source == nullptr || source_width == 0 || source_height == 0 || dst_width == 0 ||
+        dst_height == 0)
         return;
     if (dst_x >= width_ || dst_y >= height_)
         return;
-    drawn_ = true;
     const unsigned out_w = dst_width > width_ - dst_x ? width_ - dst_x : dst_width;
     const unsigned out_h = dst_height > height_ - dst_y ? height_ - dst_y : dst_height;
-    // Precompute the source column for each destination column once; reuse per row.
-    static unsigned sx[max_output_width];
-    for (unsigned column = 0; column < out_w; ++column)
-        sx[column] = column * source_width / dst_width;
-    auto *bytes = reinterpret_cast<std::uint8_t *>(pixels_);
-    const unsigned blocks_per_row = blocks_per_row_;
-    for (unsigned row = 0; row < out_h; ++row)
+    mark(dst_x, dst_y, out_w, out_h);
+    // The source column of each destination column, the source row of each destination row
+    // and each quad column's share of the tiled address, rebuilt only when the geometry
+    // changes. Only the presenting thread draws; the blit's helpers only read these.
+    static std::uint32_t source_column[max_output_width];
+    static std::uint32_t source_row[max_output_height];
+    static std::uint32_t quad_x_bits[max_output_width / 4 + 2];
+    static unsigned built[7] = {};
+    const unsigned geometry[7] = {source_width, source_height, dst_x, dst_width,
+                                  dst_height,   out_w,         out_h};
+    if (std::memcmp(built, geometry, sizeof geometry) != 0)
     {
-        const unsigned srow = row * source_height / dst_height;
-        const std::uint32_t *line = source + static_cast<std::size_t>(srow) * source_width;
-        const unsigned py = dst_y + row;
         for (unsigned column = 0; column < out_w; ++column)
-            *reinterpret_cast<std::uint32_t *>(
-                bytes + tiled_byte_offset(dst_x + column, py, blocks_per_row)) = line[sx[column]];
+            source_column[column] = column * source_width / dst_width;
+        for (unsigned row = 0; row < out_h; ++row)
+            source_row[row] = row * source_height / dst_height;
+        for (unsigned left = dst_x & ~3U, index = 0; left < dst_x + out_w; left += 4, ++index)
+            quad_x_bits[index] = ((left >> 7) << 16) | tile_x_bits(left);
+        std::memcpy(built, geometry, sizeof geometry);
     }
+    const unsigned first_quad_row = dst_y >> 2;
+    blit_run({reinterpret_cast<std::uint8_t *>(pixels_), source, source_width, dst_x, dst_x + out_w,
+              dst_y, dst_y + out_h, blocks_per_row_, source_column, source_row, quad_x_bits,
+              source_width == dst_width, first_quad_row,
+              ((dst_y + out_h + 3) >> 2) - first_quad_row, 1});
 }
 
 void read_asset_text(const char *path, std::span<char> destination,
@@ -716,11 +964,13 @@ int choose_output_set(std::int32_t video, int current) noexcept
                 const slp::timing::Scope timing{slp::timing::draw};
                 draw(canvas);
             }
-            // A frame the scene left alone (the stream with no new picture) needs no flush.
-            if (canvas.drawn_)
+            // Flush only the blocks the scene drew into: nothing when it left the frame alone
+            // (the stream with no new picture), the picture's block rows when letterboxed.
+            if (canvas.dirty_end_ > canvas.dirty_begin_)
             {
                 const slp::timing::Scope timing{slp::timing::flush};
-                flush_range(set.memory + back * set.buffer_bytes, canvas.bytes_);
+                flush_range(set.memory + back * set.buffer_bytes + canvas.dirty_begin_,
+                            canvas.dirty_end_ - canvas.dirty_begin_);
             }
             const int flipped = sceVideoOutSubmitFlip(
                 video, current * 2 + static_cast<std::int32_t>(back), 1, frame);

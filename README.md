@@ -202,8 +202,8 @@ doesn't. The mapping is `vMAJOR.MINOR.PATCH` → `NN.NNN.NNN` (`v1.2.3` → `01.
 - **Protocol** — [ihslib](https://github.com/mariotaku/ihslib), built from a patched copy.
   `patches/ihslib/` holds every change and [PINS.md](PINS.md) explains each one, plus why each
   dependency is pinned where it is.
-- **Video** — VideoDec2 hardware decode → CPU NV12→RGBA (4 threads) → tiled blit to VideoOut,
-  behind a small frame-pacing buffer.
+- **Video** — VideoDec2 hardware decode → CPU NV12→RGBA (AVX2, 6 threads) → tiled blit to VideoOut
+  (whole 64-byte lines, 5 threads), behind a small frame-pacing buffer.
 - **Audio** — Opus → `sceAudioOut`.
 - **Input** — ScePad behind an ihslib HID provider advertising the DualSense VID/PID.
 

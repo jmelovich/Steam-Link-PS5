@@ -13,6 +13,7 @@
 #include "video.hpp"
 #include "app_log.hpp"
 #include "app_storage.hpp"
+#include "pixel_convert.hpp"
 #include "stage_timing.hpp"
 
 #include <cstdint>
@@ -269,39 +270,26 @@ void release_all()
     g.vis_h = 0;
 }
 
-// BT.601 limited-range NV12 -> RGBA8888 (Steam captures BT.601 limited). One
-// picture at a time; the slow part, but correct and dependency-free.
+// BT.601 limited-range NV12 -> RGBA8888 (Steam captures BT.601 limited); the row maths
+// is in pixel_convert.hpp. One picture at a time, on this thread.
 void convert_nv12(const std::uint8_t *nv12, std::uint32_t pitch, std::uint32_t coded_height,
                   std::uint32_t width, std::uint32_t height, std::uint32_t *rgba)
 {
     const std::uint8_t *y_plane = nv12;
     const std::uint8_t *uv_plane = nv12 + static_cast<std::size_t>(pitch) * coded_height;
     for (std::uint32_t row = 0; row < height; ++row)
-    {
-        const std::uint8_t *y_row = y_plane + static_cast<std::size_t>(row) * pitch;
-        const std::uint8_t *uv_row = uv_plane + static_cast<std::size_t>(row / 2) * pitch;
-        std::uint32_t *out = rgba + static_cast<std::size_t>(row) * width;
-        for (std::uint32_t col = 0; col < width; ++col)
-        {
-            const int c = static_cast<int>(y_row[col]) - 16;
-            const int d = static_cast<int>(uv_row[(col & ~1u)]) - 128;
-            const int e = static_cast<int>(uv_row[(col & ~1u) + 1]) - 128;
-            auto clip = [](int v) -> std::uint32_t {
-                return static_cast<std::uint32_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-            };
-            const std::uint32_t r = clip((298 * c + 409 * e + 128) >> 8);
-            const std::uint32_t gg = clip((298 * c - 100 * d - 208 * e + 128) >> 8);
-            const std::uint32_t b = clip((298 * c + 516 * d + 128) >> 8);
-            // The VideoOut buffer is little-endian RGBA: red in the low byte.
-            out[col] = 0xff000000u | (b << 16) | (gg << 8) | r;
-        }
-    }
+        slp::pixels::nv12_row(y_plane + static_cast<std::size_t>(row) * pitch,
+                              uv_plane + static_cast<std::size_t>(row / 2) * pitch, width,
+                              rgba + static_cast<std::size_t>(row) * width);
+    __asm__ volatile("sfence" ::: "memory");
 }
 // ---- convert thread pool -----------------------------------------------------
-// One frame converts ~1.5 M pixels; split across workers it stays well under a
-// frame period on the console's Zen 2 cores. Workers are persistent; a job is a
-// generation bump, each worker takes its band of rows.
-constexpr int k_workers = 4;
+// A 4K frame converts ~8.3 M pixels; split across workers (AVX2, eight pixels a step) it
+// stays well under a frame period on the console's Zen 2 cores. Six workers: a title's
+// threads run on 13 cores, and the presenter's blit pool (demo_renderer.cpp) takes four
+// more while this one runs. Workers are persistent; a job is a generation bump, each
+// worker takes its band of rows.
+constexpr int k_workers = 6;
 
 struct ConvertJob
 {
@@ -331,28 +319,15 @@ void convert_band(const ConvertJob &job, int worker)
     if (first >= job.height)
         return;
     const std::uint32_t rows = first + band > job.height ? job.height - first : band;
-    // Same maths as convert_nv12, over rows [first, first + rows).
+    // Same as convert_nv12, over rows [first, first + rows).
     const std::uint8_t *y_plane = job.nv12;
     const std::uint8_t *uv_plane = job.nv12 + static_cast<std::size_t>(job.pitch) * job.coded_height;
     for (std::uint32_t row = first; row < first + rows; ++row)
-    {
-        const std::uint8_t *y_row = y_plane + static_cast<std::size_t>(row) * job.pitch;
-        const std::uint8_t *uv_row = uv_plane + static_cast<std::size_t>(row / 2) * job.pitch;
-        std::uint32_t *out = job.rgba + static_cast<std::size_t>(row) * job.width;
-        for (std::uint32_t col = 0; col < job.width; ++col)
-        {
-            const int c = static_cast<int>(y_row[col]) - 16;
-            const int d = static_cast<int>(uv_row[(col & ~1u)]) - 128;
-            const int e = static_cast<int>(uv_row[(col & ~1u) + 1]) - 128;
-            auto clip = [](int v) -> std::uint32_t {
-                return static_cast<std::uint32_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
-            };
-            const std::uint32_t r = clip((298 * c + 409 * e + 128) >> 8);
-            const std::uint32_t gg = clip((298 * c - 100 * d - 208 * e + 128) >> 8);
-            const std::uint32_t b = clip((298 * c + 516 * d + 128) >> 8);
-            out[col] = 0xff000000u | (b << 16) | (gg << 8) | r;
-        }
-    }
+        slp::pixels::nv12_row(y_plane + static_cast<std::size_t>(row) * job.pitch,
+                              uv_plane + static_cast<std::size_t>(row / 2) * job.pitch, job.width,
+                              job.rgba + static_cast<std::size_t>(row) * job.width);
+    // The row's streaming stores are weakly ordered: drain them before the frame is handed on.
+    __asm__ volatile("sfence" ::: "memory");
 }
 
 void *worker_main(void *arg)
@@ -608,7 +583,10 @@ bool start(std::uint32_t width, std::uint32_t height, std::uint32_t cap_width,
     }
     for (int i = 0; i < g.n_rgba; ++i)
     {
-        g.rgba[i] = static_cast<std::uint32_t *>(std::malloc(rgba_bytes));
+        // Cache-line aligned, so the convert's rows can take streaming stores (the heap
+        // only promises 8 bytes).
+        g.rgba[i] = static_cast<std::uint32_t *>(
+            std::aligned_alloc(64, (rgba_bytes + 63) & ~std::size_t{63}));
         if (!g.rgba[i])
         {
             // jitter_target + 3 buffers are needed, so three is the floor (no smoothing).

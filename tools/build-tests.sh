@@ -17,7 +17,9 @@ for source in "$gtest/googletest/src/gtest-all.cc" "$gtest/googletest/src/gtest_
     "$root/tests/test_demo_renderer.cpp" "$root/src/demo_renderer.cpp"; do
     object="$build/${source##*/}.o"
     args=(-std=c++20 -O2)
-    [[ $source == "$gtest/"* ]] || args=("${flags[@]}")
+    # -mavx2: the console's convert and blit paths are AVX2 (Zen 2), so test those, not the
+    # scalar fallback alone.
+    [[ $source == "$gtest/"* ]] || args=("${flags[@]}" -mavx2)
     ninja_inputs=("$source" "$cxx")
     ninja_edge CXX "$object" "${compiler_cache[@]}" "$cxx" "${args[@]}" -pthread \
         -I"$root/src" -isystem "$gtest/googletest/include" -I"$gtest/googletest" \

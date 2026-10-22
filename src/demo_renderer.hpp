@@ -96,13 +96,17 @@ class Canvas final
 
     void fill(unsigned x, unsigned y, unsigned width, unsigned height, Color color) noexcept;
     void put(unsigned x, unsigned y, std::uint32_t value) noexcept;
+    // Note a rectangle (inside the frame, not empty) as drawn, for the frame's flush.
+    void mark(unsigned x, unsigned y, unsigned width, unsigned height) noexcept;
 
     std::uint32_t *pixels_;
     unsigned width_;
     unsigned height_;
     unsigned blocks_per_row_; // 128x128-pixel tiles per row of the tiled frame buffer
     std::size_t bytes_;       // the whole tiled buffer, edge tiles included
-    bool drawn_ = false;      // anything written, so the frame needs flushing
+    // The bytes written so far, which the frame's flush covers; empty when nothing was.
+    std::size_t dirty_begin_ = 0;
+    std::size_t dirty_end_ = 0;
 
     friend void detail::present(DrawScene draw, std::string_view ready_message,
                                 bool every_frame) noexcept;
