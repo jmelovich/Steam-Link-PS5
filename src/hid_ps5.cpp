@@ -119,8 +119,10 @@ struct Slot
     bool connected = false;
     char path[24] = {};
     std::uint32_t raw_buttons = 0;
-    // Bumped whenever the slot is freed, so a host device opened on the slot's previous
-    // pad notices and closes instead of reading whoever is assigned the slot next.
+    // Bumped whenever the slot's pad goes away or (re)connects, and part of the device path
+    // (ps5://slot.generation): the host sees every reconnection as a new device and drops
+    // the old one, and a device opened on an earlier generation closes instead of reading
+    // whatever pad holds the slot now.
     std::uint32_t generation = 0;
 };
 
@@ -152,6 +154,9 @@ struct Device
     bool create_down;
     bool create_latched;
     bool intercepted; // the system owns the pad right now
+    std::uint64_t status_us; // last per-pad status line
+    unsigned reports;        // reports queued since then
+    bool started;            // the host has asked for input reports (DeviceStartInputReports)
 };
 inline Report &cur_report(Device *d) { return *reinterpret_cast<Report *>(d->cur); }
 inline const Report &prev_report(Device *d) { return *reinterpret_cast<const Report *>(d->prev); }
@@ -182,6 +187,7 @@ void scan_locked()
     if (sceUserServiceGetLoginUserIdList(users) < 0)
         return;
     bool freed[MAX_PADS] = {};
+    bool opened[MAX_PADS] = {};
     for (int i = 0; i < MAX_PADS; ++i)
     {
         Slot &slot = g_slots[i];
@@ -225,7 +231,9 @@ void scan_locked()
             }
             slot.user = user;
             slot.handle = handle;
-            std::snprintf(slot.path, sizeof slot.path, "ps5://%d", i);
+            ++slot.generation;
+            std::snprintf(slot.path, sizeof slot.path, "ps5://%d.%u", i, slot.generation);
+            opened[i] = true;
             scePadSetVibrationMode(handle, 2); // legacy motor emulation for scePadSetVibration
             slp::log("hid: pad %d opened for user %d (handle %d)", i, user, handle);
             break;
@@ -242,7 +250,28 @@ void scan_locked()
         {
             slot.connected = connected;
             g_changed = true;
-            slp::log("hid: pad %d %s", i, connected ? "connected" : "disconnected");
+            // Reconnected: start from a fresh handle for the controller the user has now.
+            if (connected && !opened[i])
+            {
+                scePadClose(slot.handle);
+                slot.handle = scePadOpen(slot.user, 0, 0, nullptr);
+                if (slot.handle >= 0)
+                    scePadSetVibrationMode(slot.handle, 2);
+                else
+                    slp::log("hid: scePadOpen(user %d) failed 0x%x", slot.user, static_cast<unsigned>(slot.handle));
+            }
+            if (!opened[i])
+            {
+                ++slot.generation;
+                std::snprintf(slot.path, sizeof slot.path, "ps5://%d.%u", i, slot.generation);
+            }
+            slp::log("hid: pad %d %s (%s)", i, connected ? "connected" : "disconnected", slot.path);
+            if (slot.handle < 0)
+            {
+                const std::uint32_t generation = slot.generation;
+                slot = Slot{};
+                slot.generation = generation;
+            }
         }
     }
 }
@@ -366,11 +395,13 @@ void device_opened(IHS_HIDDevice *device)
     self->options_forwarding = false;
     self->create_down = false;
     self->create_latched = false;
+    self->started = false;
 }
 
 void device_close(IHS_HIDDevice *device)
 {
     auto *self = reinterpret_cast<Device *>(device);
+    slp::log("hid: pad %d device closed", self->slot);
     std::lock_guard lock{g_mutex};
     if (self->slot >= 0 && self->slot < MAX_PADS && g_slots[self->slot].handle >= 0)
     {
@@ -571,6 +602,7 @@ int device_start_input_reports(IHS_HIDDevice *device, std::size_t length)
     self->report_len = length < sizeof(Report) ? sizeof(Report) : (length > kMaxReport ? kMaxReport : length);
     slp::log("hid: host wants input reports of %zu bytes from pad %d; sending %zu", length, self->slot,
              self->report_len);
+    self->started = true;
     IHS_HIDDeviceReportAddFull(device, self->cur, self->report_len);
     std::memcpy(self->prev, self->cur, kMaxReport);
     return 0;
@@ -730,8 +762,29 @@ int device_poll(IHS_HIDDevice *device)
             std::memcpy(self->cur + 0x34, &stamp, sizeof stamp);
         }
     }
+    // Like any HID device, send no input until the host has started input reports. A pad
+    // connected mid-stream is opened by the host twice in quick succession and polled before
+    // DeviceStartInputReports arrives; reports sent before that (from either instance) made
+    // the host ignore that pad's input for good, depending on timing (reproduced on hardware:
+    // 1 of 2 forced reconnects froze before this, 4 of 4 worked after). Keep tracking the
+    // state; the full report at start carries it.
+    if (!self->started)
+    {
+        std::memcpy(self->prev, self->cur, kMaxReport);
+        return 0;
+    }
     // Delta over the full host-requested length; padding bytes never change.
     IHS_HIDDeviceReportAddDelta(device, self->prev, self->cur, self->report_len);
+    ++self->reports;
+    // One line per pad every 30 s while it sends: a pad that stops sending (or sends a stuck
+    // state) is visible in the log instead of only on the host.
+    if (const std::uint64_t t = now_us(); t - self->status_us > 30000000u)
+    {
+        slp::log("hid: pad %d sent %u reports in %.1f s, buttons 0x%x", self->slot, self->reports,
+                 self->status_us ? (t - self->status_us) / 1e6 : 0.0, cur_report(self).buttons);
+        self->status_us = t;
+        self->reports = 0;
+    }
     std::memcpy(self->prev, self->cur, kMaxReport);
     return 1;
 }
@@ -775,13 +828,16 @@ bool provider_supports_device(IHS_HIDProvider *, const char *path)
 
 IHS_HIDDevice *provider_open_device(IHS_HIDProvider *, const char *path)
 {
-    const int slot = std::atoi(path + 6);
+    int slot = -1;
+    unsigned generation = 0;
+    if (std::sscanf(path + 6, "%d.%u", &slot, &generation) != 2)
+        return nullptr;
     std::lock_guard lock{g_mutex};
-    if (slot < 0 || slot >= MAX_PADS || g_slots[slot].handle < 0)
+    if (slot < 0 || slot >= MAX_PADS || g_slots[slot].handle < 0 || g_slots[slot].generation != generation)
         return nullptr;
     auto *device = reinterpret_cast<Device *>(IHS_HIDDeviceCreate(&device_class));
     device->slot = slot;
-    device->generation = g_slots[slot].generation;
+    device->generation = generation;
     slp::log("hid: host opened pad %d", slot);
     return &device->base;
 }
