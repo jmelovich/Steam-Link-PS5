@@ -122,9 +122,8 @@ std::string upper(std::string text)
     return text;
 }
 
-// The most the stream may be, from the resolution setting: a 16:9 box (2160 -> 3840x2160)
-// clamped to what the console is actually sending the TV, so a 2160P setting on a 1080p
-// display asks for 1080p. NATIVE (0) is the display's own size. Every place that tells the
+// The most the stream may be, from the resolution setting: a 16:9 box (2160 -> 3840x2160).
+// NATIVE (0) is the display's own size. Every place that tells the
 // host a resolution uses this, so the request, the negotiation and the decoder agree.
 ps5::demo::Size stream_cap()
 {
@@ -132,12 +131,9 @@ ps5::demo::Size stream_cap()
     const std::uint32_t setting = slp::settings().max_height;
     if (setting == 0)
         return display;
-    ps5::demo::Size cap{setting * 16 / 9, setting};
-    if (cap.width > display.width)
-        cap.width = display.width;
-    if (cap.height > display.height)
-        cap.height = display.height;
-    return cap;
+    // An explicit resolution is honoured even above the display's: the console scales the
+    // picture down, and it lets a 4K stream be tried (or measured) on a 1080p screen.
+    return ps5::demo::Size{setting * 16 / 9, setting};
 }
 
 // The cap the running session negotiated (set when the session is configured), for the
