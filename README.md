@@ -22,17 +22,20 @@ Tested on a PS5 **CFI-2015, firmware 13.20**, with etaHEN and ShadowMount+ 1.7be
 
 | | |
 | --- | --- |
-| **Video** | H.264, hardware decoded. Native (the TV's resolution) by default, or 2160p, 1440p, 1080p, 720p; above 1080p is experimental. Any stream resolution is scaled to fit, including when it changes mid-stream. |
+| **Video** | H.264, hardware decoded, 1080p60 by default. Native (the TV's resolution), 2160p and 1440p are selectable but experimental — see [Known issues](#known-issues). Any stream resolution is scaled to fit, including when it changes mid-stream. |
 | **Audio** | Opus, stereo. |
-| **Controller** | DualSense over ScePad. Steam sees a genuine PS5 controller (VID `054C` / PID `0CE6`), so you get PlayStation glyphs and correct bindings, plus rumble, lightbar, gyro and the touchpad (two fingers, click included). Each controller signed in to its own PS5 user (a guest is fine) is a separate pad, so local multiplayer works. |
-| **Pairing** | LAN discovery, PIN pairing, and the key is remembered. Auto-connects to the last PC. |
+| **Controller** | DualSense over ScePad. Steam sees a genuine PS5 controller (VID `054C` / PID `0CE6`), so you get PlayStation glyphs and correct bindings, plus rumble, lightbar, gyro and the touchpad (two fingers, click included). Each controller signed in to its own PS5 user (a guest is fine) is a separate pad, so local multiplayer works. Controllers can be turned on, off and back on mid-stream. |
+| **Pairing** | LAN discovery, PIN pairing, and the key is remembered. Auto-connects to the last PC, and keeps looking if Steam isn't running yet. |
 | **In-stream** | Options + touchpad click opens the Steam menu; hold both 1.5 s to quit the stream. Options + R3 is the Create button, which the console keeps for itself. |
 | **Smoothness** | A configurable frame buffer absorbs network jitter. |
 
 Implemented but **not verified** — wired up and expected to work, but nothing has confirmed
 them on hardware:
 
-- **HEVC** and **5.1 audio** — selectable, never exercised.
+- **HEVC** and **5.1 audio** — selectable, never exercised. Steam only offers HEVC when the PC
+  has a hardware encoder it can use.
+- **Above 1080p** — the console side keeps up at 4K (decode, convert and draw take under 5 ms
+  a frame), but no PC tested so far could feed it: see [Known issues](#known-issues).
 - **120 Hz output** — never run on a 120 Hz display. On a 60 Hz panel the console declines the
   mode and the app stays at 60, which is the intended fallback.
 
@@ -47,6 +50,28 @@ them on hardware:
 - **Keyboard and mouse** — no USB HID forwarding.
 - **HDR**.
 
+
+## Future work
+
+- **PyroWave video.** Steam's new beta codec (`k_EStreamVideoCodecPyrowave = 9`): a wavelet,
+  intra-only codec by Themaister ([MIT](https://github.com/Themaister/pyrowave)) for very low
+  latency at very high bitrate (roughly 200–500 Mbit/s, so wired only). What's known:
+  - **Host:** Steam only encodes it in its experimental 64-bit Linux client (Vulkan compute,
+    no NVENC needed), so it may also suit hosts where NVENC is unavailable.
+  - **Protocol:** ihslib's `remoteplay.proto` predates it. A client advertises it through new
+    `CStreamingClientConfig` fields (`enable_video_pyrowave`, `pyrowave_bitrate_kbps`, …).
+    Steam's packet framing and parity scheme for it are undocumented; a packet capture will
+    show them.
+  - **Decoding:** there is no CPU decoder anywhere. The format has no entropy coder (raw
+    coefficient bits in 32×32 blocks plus an inverse 9/7 wavelet), so an AVX2 decoder is
+    plausible: an estimated 0.5 ms a frame at 1080p and 2–3 ms at 4K. Alternatively the
+    reference GPU shaders could run on the console's GPU, if the system OpenGL ES library
+    (see `ps5-opengl`) supports compute shaders.
+  - **Plan:** check whether the 64-bit Steam client works on the host; build the reference
+    encoder/decoder on a PC; write and verify a scalar, then AVX2, decoder; patch the proto,
+    select codec 9 and dump the first frames to work out the framing; then integrate at
+    1080p.
+- **Microphone passthrough**, **keyboard and mouse**, **HDR** — see *Not implemented* above.
 
 ## What you need
 
@@ -106,7 +131,7 @@ Press Options on the launcher for settings:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| Resolution | Native | cap requested of the host: Native (the TV's resolution), 2160p, 1440p, 1080p or 720p. An explicit value is honoured even above the TV's (the console scales down). The host streams at most its own desktop resolution. Above 1080p is experimental and limited to 60 fps |
+| Resolution | 1080p | cap requested of the host: Native (the TV's resolution), 2160p, 1440p, 1080p or 720p. An explicit value is honoured even above the TV's (the console scales down). The host streams at most its own desktop resolution. Above 1080p is experimental and limited to 60 fps |
 | Bitrate cap | AUTO | advertises 100 Mbit so Steam's own bandwidth setting decides |
 | Quality | Fast | host encoder preset |
 | HEVC | Off | offer HEVC instead of H.264 (unverified) |
@@ -119,6 +144,15 @@ Press Options on the launcher for settings:
   black or hitches badly. This looks exactly like a bug in the app and is not one.
 - **Linux/Wayland hosts need `steam -pipewire`**, or Steam captures a black frame. Start Steam
   with that flag and click *Share* on the monitor picker.
+- **Above 1080p needs a PC that can encode it.** On Linux, Steam's Remote Play encoder runs in
+  the 32-bit client, and NVIDIA RTX 50-series cards have no 32-bit CUDA, so Steam can't use
+  NVENC ("NVENC - No CUDA support" in `streaming_log.txt`), falls back to software x264 and
+  greys out HEVC. Desktop capture on KDE/Wayland also copies every frame through the CPU. At
+  1440p–4K the result is a stream that freezes for seconds while audio carries on. Steam's
+  experimental 64-bit client may lift the NVENC limit.
+- **A controller that shows up in Steam, lights and rumbles but sends no input** is usually
+  held by the PS5 itself (a system notification or menu for that user). The app logs
+  `pad N taken by the system`; it passes input again once the console lets go.
 - Games see the forwarded pad as an XInput device; only Steam Input sees a DualSense. That is
   how Remote Play forwards controllers everywhere, not a limitation of this app.
 - On a weak Wi-Fi link, loss shows up as brief artifacts rather than freezes — the client
@@ -205,7 +239,9 @@ doesn't. The mapping is `vMAJOR.MINOR.PATCH` → `NN.NNN.NNN` (`v1.2.3` → `01.
 - **Video** — VideoDec2 hardware decode → CPU NV12→RGBA (AVX2, 6 threads) → tiled blit to VideoOut
   (whole 64-byte lines, 5 threads), behind a small frame-pacing buffer.
 - **Audio** — Opus → `sceAudioOut`.
-- **Input** — ScePad behind an ihslib HID provider advertising the DualSense VID/PID.
+- **Input** — ScePad behind an ihslib HID provider advertising the DualSense VID/PID, sending
+  Steam's 73-byte controller report: buttons, sticks, triggers, gyro/accelerometer and two
+  touchpad fingers. Rumble and the lightbar come back as Steam's controller commands.
 
 `docs/` covers the native tooling and PS5 platform notes.
 

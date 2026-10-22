@@ -91,5 +91,14 @@ commit the submodule change here together with a note below.
   lower of the two) and the resulting disagreement showed up as doubled latency and artifacts.
   `IHS_SessionConfig` gains `refreshRateNum/Den`; the app measures its real refresh rate and
   advertises that, leaving the host's settings in charge.
+- `0021-hid-feature-report-result-is-byte-count-and-gyro-caps.patch`: the host reads a
+  feature-report reply's result as `hid_get_feature_report`'s byte count (<= 0 = failure), and
+  ihslib answered every successful read with 0. So the host discarded the controller's caps
+  report on every attempt ("couldn't get controller details" in its `controller.txt`) and fell
+  back to device-info caps without a gyro. Reply with the byte count, and add the
+  gyro/accelerometer caps bits to that fallback.
+- `0030-negotiation-report-display-resolution.patch`: the client's `system_info` reported a
+  hard-coded 1920x1080 display. `IHS_SessionConfig` gains `displayWidth/Height`, and the app
+  reports what the console is actually sending its TV.
 
 All are candidates for upstream.
