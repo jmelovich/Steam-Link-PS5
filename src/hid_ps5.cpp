@@ -151,6 +151,7 @@ struct Device
     // Options + R3 chord: Create (Back) while both are held; hide both until fully let go.
     bool create_down;
     bool create_latched;
+    bool intercepted; // the system owns the pad right now
 };
 inline Report &cur_report(Device *d) { return *reinterpret_cast<Report *>(d->cur); }
 inline const Report &prev_report(Device *d) { return *reinterpret_cast<const Report *>(d->prev); }
@@ -627,8 +628,15 @@ int device_poll(IHS_HIDDevice *device)
         return 0;
     if (self->slot == 0)
         g_primary_buttons = sample.buttons;
-    // While the system intercepts the pad (PS menu up), hold the last state.
-    if (sample.buttons & PAD_INTERCEPTED)
+    // While the system intercepts the pad (PS menu, a system notification for that user),
+    // hold the last state. Logged on change: it looks exactly like a dead pad on the host.
+    const bool intercepted = (sample.buttons & PAD_INTERCEPTED) != 0;
+    if (intercepted != self->intercepted)
+    {
+        self->intercepted = intercepted;
+        slp::log("hid: pad %d %s by the system", self->slot, intercepted ? "taken" : "released");
+    }
+    if (intercepted)
         return 0;
     // ---- Options + touchpad-click chord ---------------------------------------------
     // Tap: send Steam's Guide button (opens the Steam / Big Picture menu). Hold 1.5 s:

@@ -94,10 +94,11 @@ While streaming, **Options + touchpad click** opens the Steam menu (the PS butto
 the console and can't be forwarded). Hold both for 1.5 seconds to leave the stream.
 **Options + R3** is the Create button, which the console also keeps for itself.
 
-Rumble needs it enabled on the PC: **Steam → Settings → Controller** → the game rumble option.
-Steam only unlocks rumble for a PlayStation pad once something turns its motion sensors on: a
-game whose Steam Input layout uses them, or opening that pad's LED/calibration page. Until then
-Steam's *Identify → Ping* does nothing; that is Steam's own logic, not the app.
+**On the PC, set Steam → Settings → Controller → PlayStation Controller Support to
+"Enabled".** On the default ("Enabled in Games w/o Support") Steam keeps rumble and the
+lightbar switched off for a streamed PlayStation pad until a game's Steam Input layout or that
+pad's LED/calibration page turns its motion sensors on. Also turn on the game rumble option
+in the same settings page.
 After updating the app, restart Steam on the PC once so it re-reads the controller's
 capabilities (gyro shows up only then).
 
