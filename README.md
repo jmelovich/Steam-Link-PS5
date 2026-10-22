@@ -105,7 +105,7 @@ Press Options on the launcher for settings:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| Resolution | 1080p | cap requested of the host |
+| Resolution | 1080p | cap requested of the host: Native (the TV's resolution), 2160p, 1440p, 1080p or 720p, never above what the console outputs. Above 1080p is experimental and limited to 60 fps |
 | Bitrate cap | AUTO | advertises 100 Mbit so Steam's own bandwidth setting decides |
 | Quality | Fast | host encoder preset |
 | HEVC | Off | offer HEVC instead of H.264 (unverified) |

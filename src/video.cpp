@@ -13,6 +13,7 @@
 #include "video.hpp"
 #include "app_log.hpp"
 #include "app_storage.hpp"
+#include "stage_timing.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -416,8 +417,8 @@ void prepare_modules()
     slp::log("video: load module 207 -> 0x%x", static_cast<unsigned>(result));
 }
 
-bool start(std::uint32_t width, std::uint32_t height, Codec codec, const std::uint8_t *,
-           std::size_t codec_data_len)
+bool start(std::uint32_t width, std::uint32_t height, std::uint32_t cap_width,
+           std::uint32_t cap_height, Codec codec, const std::uint8_t *, std::size_t codec_data_len)
 {
     std::lock_guard lock{g.mutex};
     release_all();
@@ -450,38 +451,70 @@ bool start(std::uint32_t width, std::uint32_t height, Codec codec, const std::ui
         return false;
     }
 
-    // Decoder config for this mode. H.264 High / HEVC Main, 8-bit, up to 1088 lines.
+    // Decoder config for this mode. H.264 High / HEVC Main, 8-bit.
     const bool hevc = codec == Codec::hevc;
-    g.config = {};
-    g.config.size = sizeof(g.config);
-    g.config.resource_type = 1;
-    g.config.codec_type = hevc ? 2u : 1u;             // VideoDec2 codec ids (ProsperoLight modes)
-    g.config.profile = hevc ? 0x000ee049u : 100u;     // HEVC Main / H.264 High
-    g.config.max_level = hevc ? 153u : 51u;
-    // Size the decoder to the actual stream, not a fixed 1920x1088: the host can be an
-    // ultrawide or a 1440p/4K display, and anything wider than the configured max was
-    // cropped before our scaler ever saw it. Keep >= 1920x1088 for headroom and cap at
-    // 4096x2176 (H.264 level 5.1 / HEVC 5.1). The display scaler fits whatever size to 1080p.
-    auto align16 = [](std::uint32_t v) { return (v + 15u) & ~15u; };
-    std::uint32_t mw = width < 1920 ? 1920 : (width > 4096 ? 4096 : width);
-    std::uint32_t mh = height < 1088 ? 1088 : (height > 2176 ? 2176 : height);
-    g.config.max_width = align16(mw);
-    g.config.max_height = align16(mh);
-    g.config.max_dpb_frames = 4;
-    g.config.pipeline_depth = 1;
-    g.config.compute_queue = reinterpret_cast<std::uint64_t>(g.compute_queue);
-    g.config.cpu_affinity = k_decoder_cpu_mask;
-    g.config.cpu_priority = k_decoder_priority;
-    g.config.optimize_progressive = 1;
+    // Size the decoder to the larger of the stream and the negotiated cap, not just the first
+    // picture: the host can start small (a 1280x536 launcher) and switch to the full 1440p/4K
+    // the session allows without ihslib re-issuing the video config, and anything bigger than
+    // the configured max is cropped. Keep >= 1920x1088 for headroom and cap at 4096x2176. HEVC
+    // codes in 64-pixel blocks (2160 lines arrive as 2176), H.264 in 16-pixel macroblocks.
+    const std::uint32_t grid = hevc ? 64u : 16u;
+    auto box = [grid](std::uint32_t w, std::uint32_t h, std::uint32_t &mw, std::uint32_t &mh) {
+        mw = ((w < 1920 ? 1920 : w) + grid - 1u) & ~(grid - 1u);
+        mh = ((h < 1088 ? 1088 : h) + grid - 1u) & ~(grid - 1u);
+        mw = mw > 4096 ? 4096 : mw;
+        mh = mh > 2176 ? 2176 : mh;
+    };
+    std::uint32_t cap_w = 0, cap_h = 0, stream_w = 0, stream_h = 0;
+    box(width > cap_width ? width : cap_width, height > cap_height ? height : cap_height, cap_w,
+        cap_h);
+    box(width, height, stream_w, stream_h);
+    // H.264 level 5.1 tops out near 4K30; 5.2 is what 4K60 needs. Ask for it above 1440p, and
+    // step back to 5.1 (then to the stream's own size) if the decoder refuses the request.
+    struct Attempt
+    {
+        std::uint32_t level, width, height;
+    };
+    Attempt attempts[3];
+    int attempt_count = 0;
+    if (!hevc && cap_h > 1472)
+        attempts[attempt_count++] = {52u, cap_w, cap_h};
+    attempts[attempt_count++] = {hevc ? 153u : 51u, cap_w, cap_h};
+    if (stream_w != cap_w || stream_h != cap_h)
+        attempts[attempt_count++] = {hevc ? 153u : 51u, stream_w, stream_h};
 
     videodec2_decoder_memory memory{};
-    memory.size = sizeof(memory);
-    result = sceVideodec2QueryDecoderMemoryInfo(&g.config, &memory);
-    if (result != 0)
+    for (int attempt = 0; attempt < attempt_count; ++attempt)
     {
-        slp::log("video: decoder memory query failed 0x%x", static_cast<unsigned>(result));
-        return false;
+        g.config = {};
+        g.config.size = sizeof(g.config);
+        g.config.resource_type = 1;
+        g.config.codec_type = hevc ? 2u : 1u;         // VideoDec2 codec ids (ProsperoLight modes)
+        g.config.profile = hevc ? 0x000ee049u : 100u; // HEVC Main / H.264 High
+        g.config.max_level = attempts[attempt].level;
+        g.config.max_width = static_cast<std::int32_t>(attempts[attempt].width);
+        g.config.max_height = static_cast<std::int32_t>(attempts[attempt].height);
+        g.config.max_dpb_frames = 4;
+        g.config.pipeline_depth = 1;
+        g.config.compute_queue = reinterpret_cast<std::uint64_t>(g.compute_queue);
+        g.config.cpu_affinity = k_decoder_cpu_mask;
+        g.config.cpu_priority = k_decoder_priority;
+        g.config.optimize_progressive = 1;
+
+        memory = {};
+        memory.size = sizeof(memory);
+        result = sceVideodec2QueryDecoderMemoryInfo(&g.config, &memory);
+        if (result == 0)
+            break;
+        slp::log("video: decoder memory query failed 0x%x for %ux%u level %u",
+                 static_cast<unsigned>(result), attempts[attempt].width, attempts[attempt].height,
+                 attempts[attempt].level);
     }
+    if (result != 0)
+        return false;
+    slp::log("video: decoder max %dx%d level %u (stream %ux%u, cap %ux%u), direct memory %zu MiB",
+             g.config.max_width, g.config.max_height, g.config.max_level, width, height, cap_width,
+             cap_height, static_cast<std::size_t>(limit) >> 20);
     slp::log("video: decoder memory cpu=%llu gpu=%llu shared=%llu frame=%llu align=%u",
              static_cast<unsigned long long>(memory.cpu_size),
              static_cast<unsigned long long>(memory.gpu_size),
@@ -560,12 +593,34 @@ bool start(std::uint32_t width, std::uint32_t height, Codec codec, const std::ui
     g.frame_width = width;
     g.frame_height = height;
     g.rgba_capacity = g.rgba_max_w * g.rgba_max_h;
+    // At 4K one buffer is ~33 MB, so a deep smoothing buffer is real memory: keep the set
+    // within a budget (at 2160p that still allows the default two frames of smoothing; 1440p
+    // and below are unaffected), and if the heap runs short anyway, settle for fewer buffers.
+    constexpr std::size_t k_rgba_budget = std::size_t{192} << 20;
+    const std::size_t rgba_bytes = std::size_t{g.rgba_capacity} * sizeof(std::uint32_t);
+    const int fit = k_rgba_budget / rgba_bytes < 3 ? 3 : static_cast<int>(k_rgba_budget / rgba_bytes);
+    if (g.n_rgba > fit)
+    {
+        slp::log("video: %ux%u frames are %zu bytes each, smoothing buffer capped at %d frames",
+                 g.rgba_max_w, g.rgba_max_h, rgba_bytes, fit - 3);
+        g.n_rgba = fit;
+        g.jitter_target = static_cast<std::uint32_t>(fit - 3);
+    }
     for (int i = 0; i < g.n_rgba; ++i)
     {
-        g.rgba[i] = static_cast<std::uint32_t *>(std::malloc(g.rgba_capacity * sizeof(std::uint32_t)));
+        g.rgba[i] = static_cast<std::uint32_t *>(std::malloc(rgba_bytes));
         if (!g.rgba[i])
         {
-            slp::log("video: rgba alloc failed");
+            // jitter_target + 3 buffers are needed, so three is the floor (no smoothing).
+            if (i >= 3)
+            {
+                slp::log("video: rgba alloc failed after %d buffers, smoothing buffer cut to %d",
+                         i, i - 3);
+                g.n_rgba = i;
+                g.jitter_target = static_cast<std::uint32_t>(i - 3);
+                break;
+            }
+            slp::log("video: rgba alloc failed (%zu bytes)", rgba_bytes);
             return false;
         }
     }
@@ -663,6 +718,7 @@ bool submit(const std::uint8_t *access_unit, std::size_t length, bool keyframe)
     videodec2_output output{};
     output.size = sizeof(output);
 
+    const std::uint64_t decode_started = slp::timing::now_us();
     std::int32_t result = sceVideodec2Decode(g.decoder, &input, &frame, &output);
     if (result != 0 || output.error)
     {
@@ -689,6 +745,7 @@ bool submit(const std::uint8_t *access_unit, std::size_t length, bool keyframe)
         }
     }
     g.needs_reset = false;
+    slp::timing::record(slp::timing::decode, slp::timing::now_us() - decode_started);
 
     const auto *nv12 = static_cast<const std::uint8_t *>(output.buffer);
     const std::uint32_t pitch = output.pitch_bytes ? output.pitch_bytes : output.pitch;
@@ -750,7 +807,10 @@ bool submit(const std::uint8_t *access_unit, std::size_t length, bool keyframe)
     // vblanks -> judder. `back` is reserved (converting) and the decoder's frame slot is
     // stable until the next decode (submit is single-threaded), so the convert needs no lock.
     lock.unlock();
-    convert_parallel({nv12, pitch, decoded_height, w, h, g.rgba[back]});
+    {
+        const slp::timing::Scope timing{slp::timing::convert};
+        convert_parallel({nv12, pitch, decoded_height, w, h, g.rgba[back]});
+    }
     lock.lock();
     g.converting = -1;
     g.frame_width = w;
@@ -885,7 +945,7 @@ bool self_test(const char *annexb_path)
     }
 
     slp::log("self-test: clip %ld bytes, first access unit %ld bytes", total, au_end);
-    if (!start(1920, 1080, Codec::h264, nullptr, 0))
+    if (!start(1920, 1080, 1920, 1080, Codec::h264, nullptr, 0))
         return false;
     const bool ok = submit(clip, static_cast<std::size_t>(au_end), true);
     slp::log("self-test: decode %s", ok ? "produced a picture" : "failed");

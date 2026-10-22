@@ -175,7 +175,14 @@ void settings_load()
         const char *key = line;
         const char *value = eq + 1;
         if (!std::strcmp(key, "max_height"))
-            g_settings.max_height = static_cast<std::uint32_t>(std::atoi(value)) == 720 ? 720 : 1080;
+        {
+            // 0 = NATIVE (the display's own size). Anything unknown is 1080; builds that only
+            // knew 720 and 1080 read the newer values as 1080 the same way.
+            const int height = std::atoi(value);
+            g_settings.max_height = height == 0 || height == 720 || height == 1440 || height == 2160
+                                        ? static_cast<std::uint32_t>(height)
+                                        : 1080;
+        }
         else if (!std::strcmp(key, "hevc"))
             g_settings.hevc = std::atoi(value) != 0;
         else if (!std::strcmp(key, "audio_channels"))
@@ -194,11 +201,13 @@ void settings_load()
             g_settings.jitter_frames = static_cast<std::uint32_t>(jf < 0 ? 0 : (jf > 4 ? 4 : jf));
         }
     }
-    if (g_settings.bitrate_kbps != 0 && (g_settings.bitrate_kbps < 2000 || g_settings.bitrate_kbps > 60000))
+    // The settings menu offers up to 100 Mbit/s; a saved 100000 used to read back as AUTO.
+    if (g_settings.bitrate_kbps != 0 && (g_settings.bitrate_kbps < 2000 || g_settings.bitrate_kbps > 100000))
         g_settings.bitrate_kbps = 0; // 0 = AUTO
-    log("settings: max_height=%u hevc=%d audio=%u last_host=%llu auto_connect=%d", g_settings.max_height,
-        g_settings.hevc, g_settings.audio_channels, static_cast<unsigned long long>(g_settings.last_host),
-        g_settings.auto_connect);
+    log("settings: max_height=%u hevc=%d audio=%u last_host=%llu auto_connect=%d bitrate=%u",
+        g_settings.max_height, g_settings.hevc, g_settings.audio_channels,
+        static_cast<unsigned long long>(g_settings.last_host), g_settings.auto_connect,
+        g_settings.bitrate_kbps);
 }
 } // namespace
 

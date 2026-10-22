@@ -14,6 +14,7 @@
 #include "audio.hpp"
 #include "demo_renderer.hpp"
 #include "hid_ps5.hpp"
+#include "stage_timing.hpp"
 #include "video.hpp"
 #include "ps5_network_metrics.h"
 
@@ -121,6 +122,30 @@ std::string upper(std::string text)
     return text;
 }
 
+// The most the stream may be, from the resolution setting: a 16:9 box (2160 -> 3840x2160)
+// clamped to what the console is actually sending the TV, so a 2160P setting on a 1080p
+// display asks for 1080p. NATIVE (0) is the display's own size. Every place that tells the
+// host a resolution uses this, so the request, the negotiation and the decoder agree.
+ps5::demo::Size stream_cap()
+{
+    const ps5::demo::Size display = ps5::demo::display_size();
+    const std::uint32_t setting = slp::settings().max_height;
+    if (setting == 0)
+        return display;
+    ps5::demo::Size cap{setting * 16 / 9, setting};
+    if (cap.width > display.width)
+        cap.width = display.width;
+    if (cap.height > display.height)
+        cap.height = display.height;
+    return cap;
+}
+
+// The cap the running session negotiated (set when the session is configured), for the
+// decoder and the output size; the setting cannot change mid-stream, but this keeps the two
+// from ever disagreeing.
+std::atomic<std::uint32_t> g_cap_width{1920};
+std::atomic<std::uint32_t> g_cap_height{1080};
+
 // ---- launcher input (render thread) -------------------------------------------
 
 void launcher_input()
@@ -168,7 +193,19 @@ void launcher_input()
             constexpr int bitrate_count = 8;
             switch (status.settings_cursor)
             {
-            case 0: settings.max_height = settings.max_height == 1080 ? 720 : 1080; break;
+            case 0:
+            {
+                // NATIVE -> 2160P -> 1440P -> 1080P -> 720P, and round again.
+                static const std::uint32_t heights[] = {0, 2160, 1440, 1080, 720};
+                constexpr int height_count = 5;
+                int i = 3;
+                for (int k = 0; k < height_count; ++k)
+                    if (heights[k] == settings.max_height)
+                        i = k;
+                i = (i + (forward ? 1 : height_count - 1)) % height_count;
+                settings.max_height = heights[i];
+                break;
+            }
             case 1:
             {
                 int i = 0;
@@ -275,10 +312,26 @@ void draw_stream(ps5::demo::Canvas &canvas) noexcept
     if (slp::video::latest(frame) && frame.width > 0 && frame.height > 0)
     {
         status.have_picture = true;
-        // Scale the decoded frame to fill 1920x1080, preserving aspect (letterbox).
+        // Draw at the smallest standard size that holds the picture 1:1 (1080p, 1440p, 2160p),
+        // within the negotiated cap; the console's scaler takes it the rest of the way to the
+        // TV. A 1440p stream on a 4K TV is then copied, not stretched on the CPU to 2160 lines.
+        // The new size applies from the next frame; this one uses the canvas it was given.
+        {
+            static constexpr ps5::demo::Size rungs[] = {{1920, 1080}, {2560, 1440}, {3840, 2160}};
+            ps5::demo::Size out{g_cap_width.load(), g_cap_height.load()};
+            for (const ps5::demo::Size rung : rungs)
+                if (rung.width >= frame.width && rung.height >= frame.height)
+                {
+                    out.width = rung.width < out.width ? rung.width : out.width;
+                    out.height = rung.height < out.height ? rung.height : out.height;
+                    break;
+                }
+            ps5::demo::request_output_size(out);
+        }
+        // Scale the decoded frame to fill the canvas, preserving aspect (letterbox).
         // The host streams at its own aspect (e.g. 1280x536), so a 1:1 copy would
         // leave most of the screen black; scaling makes any resolution fill.
-        constexpr unsigned screen_w = 1920, screen_h = 1080;
+        const unsigned screen_w = canvas.width(), screen_h = canvas.height();
         unsigned dst_w = screen_w, dst_h = frame.height * screen_w / frame.width;
         if (dst_h > screen_h)
         {
@@ -288,11 +341,15 @@ void draw_stream(ps5::demo::Canvas &canvas) noexcept
         const unsigned dst_x = (screen_w - dst_w) / 2, dst_y = (screen_h - dst_h) / 2;
         // Each VideoOut buffer remembers which picture it holds; only redraw when a
         // newer one exists (the tiled blit is the costliest thing we do per refresh).
-        static std::uint64_t drawn[2] = {0, 0};
-        static const void *drawn_for[2] = {nullptr, nullptr};
-        static unsigned drawn_w[2] = {0, 0}, drawn_h[2] = {0, 0};
+        // Two buffers per output size, and up to four sizes (see request_output_size).
+        constexpr int k_slots = 8;
+        static std::uint64_t drawn[k_slots] = {};
+        static const void *drawn_for[k_slots] = {};
+        static unsigned drawn_w[k_slots] = {}, drawn_h[k_slots] = {};
         const void *id = canvas.identity();
-        int i = drawn_for[0] == id ? 0 : (drawn_for[1] == id ? 1 : (drawn_for[0] == nullptr ? 0 : 1));
+        int i = 0;
+        while (i < k_slots - 1 && drawn_for[i] != id && drawn_for[i] != nullptr)
+            ++i;
         // Also clear when the letterbox rectangle changes: after a mid-stream resolution change
         // the new picture can be smaller than the last one drawn into this buffer, and without a
         // clear the old image's edges stay on screen around it.
@@ -306,6 +363,7 @@ void draw_stream(ps5::demo::Canvas &canvas) noexcept
         }
         if (drawn[i] != frame.serial)
         {
+            const slp::timing::Scope timing{slp::timing::blit};
             canvas.blit_scaled(frame.rgba, frame.width, frame.height, dst_x, dst_y, dst_w, dst_h);
             drawn[i] = frame.serial;
         }
@@ -313,8 +371,9 @@ void draw_stream(ps5::demo::Canvas &canvas) noexcept
     }
     else
     {
+        const unsigned scale = canvas.height() / 1080 > 1 ? canvas.height() / 1080 : 1;
         canvas.clear(Color::background);
-        canvas.text(120, 500, "WAITING FOR THE FIRST PICTURE", 5, Color::cyan);
+        canvas.text(120 * scale, 500 * scale, "WAITING FOR THE FIRST PICTURE", 5 * scale, Color::cyan);
     }
 }
 
@@ -375,8 +434,16 @@ void draw_settings(ps5::demo::Canvas &canvas) noexcept
     else
         std::snprintf(jitter, sizeof jitter, "%u FRAMES (~%u MS)", settings.jitter_frames,
                       settings.jitter_frames * 1000u / 60u);
+    char resolution[40];
+    const ps5::demo::Size display = ps5::demo::display_size();
+    if (settings.max_height == 0)
+        std::snprintf(resolution, sizeof resolution, "NATIVE (%uX%u)", display.width, display.height);
+    else if (settings.max_height > display.height)
+        std::snprintf(resolution, sizeof resolution, "%uP (DISPLAY %uP)", settings.max_height, display.height);
+    else
+        std::snprintf(resolution, sizeof resolution, "%uP", settings.max_height);
     const char *rows[6][2] = {
-        {"RESOLUTION", settings.max_height == 1080 ? "1080P" : "720P"},
+        {"RESOLUTION", resolution},
         {"BITRATE CAP", bitrate},
         {"QUALITY", settings.quality == 1 ? "FAST" : settings.quality == 2 ? "BEAUTIFUL" : "BALANCED"},
         {"HEVC", settings.hevc ? "ON" : "OFF"},
@@ -429,6 +496,8 @@ void draw_scene(ps5::demo::Canvas &canvas) noexcept
         if (t - v_t0 >= 1000)
         {
             g_display_hz = static_cast<std::uint32_t>(v_n * 1000 / (t - v_t0));
+            if (g_display_hz > 0)
+                slp::timing::budget_us = 1000000u / g_display_hz;
             v_t0 = t;
             v_n = 0;
         }
@@ -444,6 +513,12 @@ void draw_scene(ps5::demo::Canvas &canvas) noexcept
         draw_stream(canvas);
         return;
     }
+    // The menus draw at 1920x1080. Coming back from a larger stream, this frame's canvas is
+    // still the stream's: leave it untouched (it shows the last picture once more) and draw
+    // the menu from the next frame on, at the menu size.
+    ps5::demo::request_output_size({1920, 1080});
+    if (canvas.width() != 1920 || canvas.height() != 1080)
+        return;
     launcher_input();
     auto_connect_tick();
     switch (mode)
@@ -514,13 +589,13 @@ struct ClientFlow
 
 void request_stream(IHS_Client *client, ClientFlow &flow)
 {
-    const slp::Settings &settings = slp::settings();
     IHS_StreamingRequest request{};
     request.streamingEnable.video = true;
     request.streamingEnable.audio = true;
     request.streamingEnable.input = true;
-    request.maxResolution.x = settings.max_height == 720 ? 1280 : 1920;
-    request.maxResolution.y = static_cast<std::int32_t>(settings.max_height);
+    const ps5::demo::Size cap = stream_cap();
+    request.maxResolution.x = static_cast<std::int32_t>(cap.width);
+    request.maxResolution.y = static_cast<std::int32_t>(cap.height);
     request.audioChannelCount = 2;
     request.streamingInterface = IHS_StreamInterfaceBigPicture;
     set_state("REQUESTING STREAM");
@@ -649,7 +724,7 @@ int on_video_start(IHS_Session *, const IHS_StreamVideoConfig *config, void *)
              static_cast<int>(config->codec), config->codecDataLen);
     status.have_picture = false;
     if (config->codec == IHS_StreamVideoCodecH264 || config->codec == IHS_StreamVideoCodecHEVC)
-        slp::video::start(config->width, config->height,
+        slp::video::start(config->width, config->height, g_cap_width.load(), g_cap_height.load(),
                           config->codec == IHS_StreamVideoCodecHEVC ? slp::video::Codec::hevc
                                                                     : slp::video::Codec::h264,
                           config->codecData, config->codecDataLen);
@@ -741,14 +816,22 @@ void on_session_configuring(IHS_Session *, IHS_SessionConfig *config, void *)
     config->maxBitrateKbps =
         settings.bitrate_kbps != 0 ? static_cast<std::int32_t>(settings.bitrate_kbps) : 100000;
     config->quality = static_cast<std::int32_t>(settings.quality);
-    config->maxResolutionY = static_cast<std::int32_t>(settings.max_height);
-    config->maxResolutionX = settings.max_height <= 720 ? 1280 : 1920;
+    const ps5::demo::Size cap = stream_cap();
+    const ps5::demo::Size display = ps5::demo::display_size();
+    g_cap_width = cap.width;
+    g_cap_height = cap.height;
+    config->maxResolutionX = static_cast<std::int32_t>(cap.width);
+    config->maxResolutionY = static_cast<std::int32_t>(cap.height);
+    config->displayWidth = static_cast<std::int32_t>(display.width);
+    config->displayHeight = static_cast<std::int32_t>(display.height);
     // Advertise the display's real refresh rate (measured from the vblank cadence) so the
     // host streams at the lower of this and its own Remote Play framerate setting. The old
     // hard-coded 59.94 silently vetoed a user's 120 Hz choice and, worse, left the host and
     // client disagreeing about the frame rate. 0/0 = not measured yet -> library default.
+    // Above 1080p, advertise at most 59.94 even on a 120 Hz output: decoding, converting and
+    // drawing on the CPU cannot keep up with 1440p/2160p at 120 fps.
     const std::uint32_t hz = g_display_hz.load();
-    if (hz >= 100)
+    if (hz >= 100 && cap.height <= 1080)
     {
         config->refreshRateNum = 11988;
         config->refreshRateDen = 100;
@@ -763,11 +846,11 @@ void on_session_configuring(IHS_Session *, IHS_SessionConfig *config, void *)
         config->refreshRateNum = 0;
         config->refreshRateDen = 0;
     }
-    slp::log("session config: %dx%d, bitrate cap %d kbit/s (%s), quality %u, hevc %d, refresh %u Hz measured -> "
-             "advertise %d/%d",
-             config->maxResolutionX, config->maxResolutionY, config->maxBitrateKbps,
-             settings.bitrate_kbps ? "explicit" : "AUTO", settings.quality, settings.hevc, hz,
-             config->refreshRateNum, config->refreshRateDen);
+    slp::log("session config: %dx%d (setting %u, display %ux%u), bitrate cap %d kbit/s (%s), quality %u, "
+             "hevc %d, refresh %u Hz measured -> advertise %d/%d",
+             config->maxResolutionX, config->maxResolutionY, settings.max_height, display.width,
+             display.height, config->maxBitrateKbps, settings.bitrate_kbps ? "explicit" : "AUTO",
+             settings.quality, settings.hevc, hz, config->refreshRateNum, config->refreshRateDen);
 }
 
 void on_session_connected(IHS_Session *session, void *)
@@ -818,6 +901,27 @@ void *reporter_main(void *arg)
                  static_cast<unsigned long long>((net.bytes - last_bytes) / 1024),
                  static_cast<unsigned long long>(g_submit_slow.load()),
                  in_flight && now_ms() - started > 1000 ? " [SUBMIT STUCK]" : "");
+        // Where each picture's time goes (us): the resolution's cost on the console. "over" counts
+        // samples longer than one display refresh.
+        {
+            char line[400];
+            int length = std::snprintf(line, sizeof line, "timing: budget %u us",
+                                       slp::timing::budget_us.load());
+            for (int stage = 0; stage < slp::timing::stage_count && length > 0 &&
+                                static_cast<std::size_t>(length) < sizeof line;
+                 ++stage)
+            {
+                const slp::timing::Summary t = slp::timing::take(static_cast<slp::timing::Stage>(stage));
+                length += std::snprintf(line + length, sizeof line - static_cast<std::size_t>(length),
+                                        " | %s n %llu avg %llu max %llu over %llu",
+                                        slp::timing::stage_names[stage],
+                                        static_cast<unsigned long long>(t.samples),
+                                        static_cast<unsigned long long>(t.avg_us),
+                                        static_cast<unsigned long long>(t.max_us),
+                                        static_cast<unsigned long long>(t.over));
+            }
+            slp::log("%s", line);
+        }
         last_video = video;
         last_audio = audio;
         last_packets = net.packets;

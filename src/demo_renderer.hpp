@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -24,6 +25,12 @@ enum class Color : std::uint32_t
     yellow = UINT32_C(0xff00ffff),
 };
 
+struct Size
+{
+    unsigned width;
+    unsigned height;
+};
+
 class Canvas;
 using DrawScene = void (*)(Canvas &) noexcept;
 // Draws the scene once and keeps it on screen.
@@ -32,11 +39,23 @@ using DrawScene = void (*)(Canvas &) noexcept;
 // frame; drawing on the CPU, a full 1920x1080 frame takes longer than one display refresh.
 [[noreturn]] void run_frames(DrawScene draw, std::string_view ready_message) noexcept;
 
+// The console's output resolution (the TV's mode, e.g. 3840x2160), read from VideoOut once
+// the first frame is on screen. 1920x1080 until then, or if VideoOut does not say.
+Size display_size() noexcept;
+
+// The frame-buffer size to draw at from the next frame on. The default, 1920x1080, is what
+// the menus use; anything smaller is drawn at 1920x1080 too. A larger size gets its own
+// pair of buffers, registered with VideoOut the first time it is asked for and kept, so a
+// stream at 1440p or 2160p is drawn 1:1 instead of being squeezed into 1080p and upscaled
+// again by the console. If that registration fails the output stays at 1920x1080.
+void request_output_size(Size size) noexcept;
+
 namespace detail
 {
 [[noreturn]] void present(DrawScene draw, std::string_view ready_message,
                           bool every_frame) noexcept;
-}
+Canvas make_canvas(std::uint32_t *pixels, Size size) noexcept;
+} // namespace detail
 
 class Canvas final
 {
@@ -54,21 +73,40 @@ class Canvas final
     // Used to fill the screen from a stream of any resolution.
     void blit_scaled(const std::uint32_t *source, unsigned source_width, unsigned source_height,
                      unsigned dst_x, unsigned dst_y, unsigned dst_width, unsigned dst_height) noexcept;
-    // Which of the (two) frame buffers this canvas draws into; stable across frames.
+    // Which frame buffer this canvas draws into; stable across frames.
     const void *identity() const noexcept
     {
         return pixels_;
     }
+    unsigned width() const noexcept
+    {
+        return width_;
+    }
+    unsigned height() const noexcept
+    {
+        return height_;
+    }
 
   private:
-    explicit Canvas(std::uint32_t *pixels) noexcept : pixels_{pixels}
+    Canvas(std::uint32_t *pixels, unsigned width, unsigned height, std::size_t bytes) noexcept
+        : pixels_{pixels}, width_{width}, height_{height}, blocks_per_row_{(width + 127U) >> 7},
+          bytes_{bytes}
     {
     }
 
+    void fill(unsigned x, unsigned y, unsigned width, unsigned height, Color color) noexcept;
+    void put(unsigned x, unsigned y, std::uint32_t value) noexcept;
+
     std::uint32_t *pixels_;
+    unsigned width_;
+    unsigned height_;
+    unsigned blocks_per_row_; // 128x128-pixel tiles per row of the tiled frame buffer
+    std::size_t bytes_;       // the whole tiled buffer, edge tiles included
+    bool drawn_ = false;      // anything written, so the frame needs flushing
 
     friend void detail::present(DrawScene draw, std::string_view ready_message,
                                 bool every_frame) noexcept;
+    friend Canvas detail::make_canvas(std::uint32_t *pixels, Size size) noexcept;
 };
 
 void read_asset_text(const char *path, std::span<char> destination,

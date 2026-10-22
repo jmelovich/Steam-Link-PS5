@@ -30,9 +30,13 @@ enum class Codec
 };
 
 // Create the decoder for a stream. codec_data is the Annex-B SPS/PPS, if the host
-// sent any. Returns false and logs why on failure; the session keeps running
-// without a picture. Safe to call again for a new stream (recreates the decoder).
-bool start(std::uint32_t width, std::uint32_t height, Codec codec, const std::uint8_t *codec_data,
+// sent any. cap_width/height is the most the session negotiated: the decoder and its
+// buffers are sized to the larger of that and the first picture, so the host raising
+// the resolution mid-stream still fits. Returns false and logs why on failure; the
+// session keeps running without a picture. Safe to call again for a new stream
+// (recreates the decoder).
+bool start(std::uint32_t width, std::uint32_t height, std::uint32_t cap_width,
+           std::uint32_t cap_height, Codec codec, const std::uint8_t *codec_data,
            std::size_t codec_data_len);
 
 // Decode one Annex-B access unit. Returns true when a picture was produced and
