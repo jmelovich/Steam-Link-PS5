@@ -435,8 +435,7 @@ int device_write(IHS_HIDDevice *device, const std::uint8_t *data, std::size_t le
     // Steam's streaming host sends controller output as this fixed command set (opcodes
     // 0x01..0x0b, verified against steamclient.so); it does NOT send the native DualSense
     // 0x02 output report to a streamed pad, even a PS5-typed one, so there is no native
-    // path to parse here. Rumble (0x01) and the LED (0x05) are logged so their arrival and
-    // the ScePad result are visible.
+    // path to parse here.
     switch (data[0])
     {
     case 0x01: // rumble: u16 low, u16 high, u32 duration ms
@@ -449,12 +448,10 @@ int device_write(IHS_HIDDevice *device, const std::uint8_t *data, std::size_t le
         std::memcpy(&high, data + 3, 2);
         std::memcpy(&duration_ms, data + 5, 4);
         const std::uint8_t motors[2] = {static_cast<std::uint8_t>(low >> 8), static_cast<std::uint8_t>(high >> 8)};
-        const std::int32_t rc = scePadSetVibration(handle, motors);
+        scePadSetVibration(handle, motors);
         // ScePad has no timeout: stop the motors ourselves when the host's duration ends,
         // so a dropped stream or a lost "stop" never leaves the pad buzzing.
         self->rumble_until_us = (motors[0] || motors[1]) ? now_us() + duration_ms * 1000ull : 0;
-        slp::log("hid: pad %d rumble large=%u small=%u (scePadSetVibration 0x%x)", self->slot, motors[0], motors[1],
-                 static_cast<unsigned>(rc));
         return 0;
     }
     case 0x05: // canonical LED r,g,b
@@ -462,9 +459,7 @@ int device_write(IHS_HIDDevice *device, const std::uint8_t *data, std::size_t le
         if (length < 4)
             return -1;
         const std::uint8_t color[4] = {data[1], data[2], data[3], 0};
-        const std::int32_t rc = scePadSetLightBar(handle, color);
-        slp::log("hid: pad %d led r=%u g=%u b=%u (scePadSetLightBar 0x%x)", self->slot, data[1], data[2], data[3],
-                 static_cast<unsigned>(rc));
+        scePadSetLightBar(handle, color);
         return 0;
     }
     case 0x06: // trigger rumble: the DualSense has no trigger motors in this model

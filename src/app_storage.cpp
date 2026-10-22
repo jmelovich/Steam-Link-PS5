@@ -176,12 +176,12 @@ void settings_load()
         const char *value = eq + 1;
         if (!std::strcmp(key, "max_height"))
         {
-            // 0 = NATIVE (the display's own size), also for anything unknown. Builds that only
-            // knew 720 and 1080 read the newer values as 1080.
+            // 0 = NATIVE (the display's own size). Anything unknown is 1080; builds that only
+            // knew 720 and 1080 read the newer values as 1080 the same way.
             const int height = std::atoi(value);
-            g_settings.max_height = height == 720 || height == 1080 || height == 1440 || height == 2160
+            g_settings.max_height = height == 0 || height == 720 || height == 1440 || height == 2160
                                         ? static_cast<std::uint32_t>(height)
-                                        : 0;
+                                        : 1080;
         }
         else if (!std::strcmp(key, "hevc"))
             g_settings.hevc = std::atoi(value) != 0;
