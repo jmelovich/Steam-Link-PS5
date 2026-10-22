@@ -79,8 +79,8 @@ struct __attribute__((packed)) Report
 {
     std::int16_t axes[6];
     std::uint32_t flags;
-    std::uint16_t buttons;
-    std::uint8_t padding1[9];
+    std::uint32_t buttons; // the host decodes 26 bits (SDL numbering, up to MISC6)
+    std::uint8_t padding1[7];
     std::uint8_t version;
     std::int16_t gyro[3];
     std::int16_t accel[3];
@@ -94,7 +94,7 @@ enum : unsigned
 {
     BTN_A = 0, BTN_B = 1, BTN_X = 2, BTN_Y = 3, BTN_BACK = 4, BTN_GUIDE = 5, BTN_START = 6,
     BTN_LS = 7, BTN_RS = 8, BTN_LB = 9, BTN_RB = 10, BTN_DUP = 11, BTN_DDOWN = 12, BTN_DLEFT = 13,
-    BTN_DRIGHT = 14,
+    BTN_DRIGHT = 14, BTN_TOUCHPAD = 20,
     AX_LX = 0, AX_LY = 1, AX_RX = 2, AX_RY = 3, AX_LT = 4, AX_RT = 5,
 };
 
@@ -119,6 +119,9 @@ struct Slot
     bool connected = false;
     char path[24] = {};
     std::uint32_t raw_buttons = 0;
+    // Bumped whenever the slot is freed, so a host device opened on the slot's previous
+    // pad notices and closes instead of reading whoever is assigned the slot next.
+    std::uint32_t generation = 0;
 };
 
 // The host picks the input-report length it will parse (DeviceStartInputReports.length);
@@ -133,7 +136,10 @@ struct Device
     alignas(Report) std::uint8_t cur[kMaxReport];
     alignas(Report) std::uint8_t prev[kMaxReport];
     std::size_t report_len; // bytes the host wants per report (>= sizeof(Report))
+    std::uint32_t generation; // the slot's generation when the host opened this device
     bool sensors;
+    std::uint64_t rumble_until_us; // stop the motors at this time (0 = not rumbling)
+    std::uint16_t opcodes_seen;    // host write opcodes 0x00..0x0f logged once each
     // Options + touchpad-click chord: a tap sends Steam's Guide (Steam) button; a 1.5 s
     // hold leaves the stream (main.cpp stream_chord reads the raw g_primary_buttons).
     bool chord_down;                  // both held right now
@@ -142,6 +148,9 @@ struct Device
     std::uint64_t guide_until_us;     // emit Guide while now < this
     std::uint64_t options_pending_us; // lone Options seen, held back to see if a chord follows
     bool options_forwarding;          // lone Options confirmed as a real press
+    // Options + R3 chord: Create (Back) while both are held; hide both until fully let go.
+    bool create_down;
+    bool create_latched;
 };
 inline Report &cur_report(Device *d) { return *reinterpret_cast<Report *>(d->cur); }
 inline const Report &prev_report(Device *d) { return *reinterpret_cast<const Report *>(d->prev); }
@@ -171,8 +180,10 @@ void scan_locked()
     std::int32_t users[4] = {-1, -1, -1, -1};
     if (sceUserServiceGetLoginUserIdList(users) < 0)
         return;
-    for (Slot &slot : g_slots)
+    bool freed[MAX_PADS] = {};
+    for (int i = 0; i < MAX_PADS; ++i)
     {
+        Slot &slot = g_slots[i];
         if (slot.handle < 0)
             continue;
         bool present = false;
@@ -181,8 +192,12 @@ void scan_locked()
         if (!present)
         {
             scePadClose(slot.handle);
+            const std::uint32_t generation = slot.generation + 1;
             slot = Slot{};
+            slot.generation = generation;
+            freed[i] = true;
             g_changed = true;
+            slp::log("hid: pad %d closed (user signed out)", i);
         }
     }
     for (std::int32_t user : users)
@@ -197,7 +212,9 @@ void scan_locked()
         for (int i = 0; i < MAX_PADS; ++i)
         {
             Slot &slot = g_slots[i];
-            if (slot.handle >= 0)
+            // A slot freed in this pass waits for the next scan, after the host has
+            // re-enumerated and closed the device that still points at it.
+            if (slot.handle >= 0 || freed[i])
                 continue;
             const std::int32_t handle = scePadOpen(user, 0, 0, nullptr);
             if (handle < 0)
@@ -248,7 +265,8 @@ std::int16_t remap(float value, float low, float high)
 }
 
 // Fill a wire report from a pad sample. Returns true when it differs from `before`.
-bool fill_report(Report &report, const Report &before, const PadSample &sample, bool sensors, bool guide)
+bool fill_report(Report &report, const Report &before, const PadSample &sample, bool sensors, bool guide,
+                 bool create)
 {
     report.axes[AX_LX] = stick(sample.left_x);
     report.axes[AX_LY] = stick(sample.left_y);
@@ -257,16 +275,17 @@ bool fill_report(Report &report, const Report &before, const PadSample &sample, 
     report.axes[AX_LT] = trigger(sample.left_trigger);
     report.axes[AX_RT] = trigger(sample.right_trigger);
     const std::uint32_t b = sample.buttons;
-    std::uint16_t buttons = 0;
+    std::uint32_t buttons = 0;
     auto set = [&](bool on, unsigned bit) {
         if (on)
-            buttons |= static_cast<std::uint16_t>(1u << bit);
+            buttons |= 1u << bit;
     };
     set(b & PAD_CROSS, BTN_A);
     set(b & PAD_CIRCLE, BTN_B);
     set(b & PAD_SQUARE, BTN_X);
     set(b & PAD_TRIANGLE, BTN_Y);
-    set(b & PAD_TOUCH, BTN_BACK);
+    set(b & PAD_TOUCH, BTN_TOUCHPAD);
+    set(create, BTN_BACK); // the DualSense Create button (the console keeps the real one)
     set(b & PAD_OPTIONS, BTN_START);
     set(b & PAD_L3, BTN_LS);
     set(b & PAD_R3, BTN_RS);
@@ -287,7 +306,14 @@ bool fill_report(Report &report, const Report &before, const PadSample &sample, 
             report.accel[i] = remap(sample.acceleration[i] * 9.80665f, -19.6133f, 19.6133f);
             report.gyro[i] = remap(sample.angular_velocity[i], -34.90659f, 34.90659f);
         }
+        // The host decodes the gyro (0x402) and accelerometer (0x004) only when flagged.
+        // Flagged reports must also carry a fresh report timestamp (device_poll, 0x30):
+        // with the flags but no timestamp the host took every report as a stale duplicate
+        // and ignored all input from the pad.
+        report.flags |= 0x0406;
     }
+    else
+        report.flags &= ~0x0406u;
     return std::memcmp(&report, &before, sizeof(Report)) != 0;
 }
 
@@ -311,12 +337,16 @@ void device_opened(IHS_HIDDevice *device)
     std::memset(self->cur, 0, kMaxReport);
     std::memset(self->prev, 0, kMaxReport);
     self->report_len = sizeof(Report);
+    self->rumble_until_us = 0;
+    self->opcodes_seen = 0;
     self->chord_down = false;
     self->chord_latched = false;
     self->chord_start_us = 0;
     self->guide_until_us = 0;
     self->options_pending_us = 0;
     self->options_forwarding = false;
+    self->create_down = false;
+    self->create_latched = false;
 }
 
 void device_close(IHS_HIDDevice *device)
@@ -343,6 +373,15 @@ int device_write(IHS_HIDDevice *device, const std::uint8_t *data, std::size_t le
     if (self->slot < 0 || self->slot >= MAX_PADS || g_slots[self->slot].handle < 0)
         return -1;
     const std::int32_t handle = g_slots[self->slot].handle;
+    // Log the first write of each opcode per pad, so a log shows what the host ever sends.
+    if (data[0] < 16 && !(self->opcodes_seen & (1u << data[0])))
+    {
+        self->opcodes_seen |= static_cast<std::uint16_t>(1u << data[0]);
+        char hex[3 * 8 + 1] = {};
+        for (std::size_t i = 0; i < length && i < 8; ++i)
+            std::snprintf(hex + 3 * i, 4, " %02x", data[i]);
+        slp::log("hid: pad %d first write opcode 0x%02x, %zu bytes:%s", self->slot, data[0], length, hex);
+    }
     // Steam's streaming host sends controller output as this fixed command set (opcodes
     // 0x01..0x0b, verified against steamclient.so); it does NOT send the native DualSense
     // 0x02 output report to a streamed pad, even a PS5-typed one, so there is no native
@@ -355,10 +394,15 @@ int device_write(IHS_HIDDevice *device, const std::uint8_t *data, std::size_t le
         if (length < 9)
             return -1;
         std::uint16_t low, high;
+        std::uint32_t duration_ms;
         std::memcpy(&low, data + 1, 2);
         std::memcpy(&high, data + 3, 2);
+        std::memcpy(&duration_ms, data + 5, 4);
         const std::uint8_t motors[2] = {static_cast<std::uint8_t>(low >> 8), static_cast<std::uint8_t>(high >> 8)};
         const std::int32_t rc = scePadSetVibration(handle, motors);
+        // ScePad has no timeout: stop the motors ourselves when the host's duration ends,
+        // so a dropped stream or a lost "stop" never leaves the pad buzzing.
+        self->rumble_until_us = (motors[0] || motors[1]) ? now_us() + duration_ms * 1000ull : 0;
         slp::log("hid: pad %d rumble large=%u small=%u (scePadSetVibration 0x%x)", self->slot, motors[0], motors[1],
                  static_cast<unsigned>(rc));
         return 0;
@@ -380,13 +424,17 @@ int device_write(IHS_HIDDevice *device, const std::uint8_t *data, std::size_t le
             return -1;
         self->sensors = data[1] != 0;
         scePadSetMotionSensorState(handle, self->sensors);
+        slp::log("hid: pad %d sensors %s", self->slot, self->sensors ? "on" : "off");
         return 0;
     case 0x09: // requested report version
         if (length < 2)
             return -1;
         cur_report(self).version = data[1];
         return 0;
-    case 0x0a: // PS5 rumble mode
+    case 0x0a: // PlayStation "enhanced mode" on/off (sent with the sensor setting)
+        if (length >= 2)
+            slp::log("hid: pad %d enhanced mode %u", self->slot, data[1]);
+        return 0;
     case 0x0b: // player index
         return 0;
     default:
@@ -437,20 +485,28 @@ int device_get_feature_report(IHS_HIDDevice *device, const std::uint8_t *report_
     }
     case 0x04: // caps
     {
+        // Layout as the host parses it (steamclient.so): a non-zero caps dword at offset
+        // 15 replaces the device-info caps entirely.
         struct __attribute__((packed)) Caps
         {
             bool valid;
             bool xinput;
             std::int32_t controller_type;
-            std::int32_t player_index;
+            std::uint8_t player_index;
+            std::uint8_t reserved1[3];
             bool hid;
-            std::uint8_t pad[9];
+            std::int32_t reserved2;
+            std::uint32_t caps;
+            std::uint8_t reserved3;
         } caps{};
         static_assert(sizeof(Caps) == 20);
         caps.valid = true;
         caps.xinput = false;
         caps.controller_type = 45; // k_ControllerTypePS5Controller: PlayStation glyphs on the host
-        caps.player_index = self->slot;
+        caps.player_index = static_cast<std::uint8_t>(self->slot);
+        // ihslib's device-info caps (sticks, buttons, triggers, rumble, LED) plus gyro and
+        // accelerometer (0x00040800), the bits Valve's client adds when SDL reports a gyro.
+        caps.caps = 0x008343ffu | 0x00040800u;
         // Not a HIDAPI-backed device. ihslib's SDL provider only reports hid=true when
         // SDL opened the pad through hidapi; claiming it made the host treat us as a raw
         // native DualSense and request 73-byte reports it then could not parse from our
@@ -522,12 +578,19 @@ int device_poll(IHS_HIDDevice *device)
     std::int32_t handle;
     {
         std::lock_guard lock{g_mutex};
-        if (self->slot < 0 || self->slot >= MAX_PADS)
+        if (self->slot < 0 || self->slot >= MAX_PADS || g_slots[self->slot].generation != self->generation)
             return -1;
         handle = g_slots[self->slot].handle;
-        // Rescan users and connections about once a second, from the first device.
+        // Rescan users and connections about once a second, from whichever device polls
+        // first: tying it to pad 0 stopped all hotplug once pad 0 went away.
         const std::uint64_t now = now_us();
-        if (self->slot == 0 && now - g_last_scan_us > 1000000u)
+        if (self->rumble_until_us && now >= self->rumble_until_us && handle >= 0)
+        {
+            const std::uint8_t off[2] = {0, 0};
+            scePadSetVibration(handle, off);
+            self->rumble_until_us = 0;
+        }
+        if (now - g_last_scan_us > 1000000u)
         {
             g_last_scan_us = now;
             scan_locked();
@@ -555,12 +618,39 @@ int device_poll(IHS_HIDDevice *device)
     // until both are let go, Options and the touchpad click are hidden from Steam. A lone
     // Options press is held back ~60 ms so a chord never leaks a stray Start; a quick solo
     // Options tap shorter than that is replayed so it is not lost.
+    // Options + R3 works the same way for the Create button, which the console intercepts:
+    // Create is held for as long as both are, and both stay hidden until fully let go.
     {
         const std::uint64_t t = now_us();
         const bool raw_opt = (sample.buttons & PAD_OPTIONS) != 0;
         const bool raw_touch = (sample.buttons & PAD_TOUCH) != 0;
+        const bool raw_r3 = (sample.buttons & PAD_R3) != 0;
         constexpr std::uint64_t k_hold_back_us = 60000, k_tap_max_us = 1000000, k_guide_pulse_us = 120000;
-        if (self->chord_down)
+        bool create = false;
+        if (self->create_down || self->create_latched)
+        {
+            if (self->create_down && raw_opt && raw_r3)
+                create = true;
+            else if (self->create_down)
+            {
+                self->create_down = false;
+                self->create_latched = true;
+            }
+            if (self->create_latched && !raw_opt && !raw_r3)
+                self->create_latched = false;
+            sample.buttons &= ~(PAD_OPTIONS | PAD_R3);
+            self->options_pending_us = 0;
+            self->options_forwarding = false;
+        }
+        else if (raw_opt && raw_r3 && !self->chord_down && !self->chord_latched)
+        {
+            self->create_down = true;
+            create = true;
+            sample.buttons &= ~(PAD_OPTIONS | PAD_R3);
+            self->options_pending_us = 0;
+            self->options_forwarding = false;
+        }
+        else if (self->chord_down)
         {
             if (!(raw_opt && raw_touch))
             {
@@ -609,8 +699,18 @@ int device_poll(IHS_HIDDevice *device)
             self->options_forwarding = false;
         }
         const bool guide = t < self->guide_until_us;
-        if (!fill_report(cur_report(self), prev_report(self), sample, self->sensors, guide))
+        if (!fill_report(cur_report(self), prev_report(self), sample, self->sensors, guide, create))
             return 0;
+        // The host's 73-byte (V3) report carries a report timestamp in microseconds at 0x30,
+        // which must change from report to report, and the IMU sample time in 100 ns units
+        // at 0x34, which Steam uses for gyro timing.
+        if (self->sensors && self->report_len >= 0x38)
+        {
+            const auto report_stamp = static_cast<std::uint32_t>(t);
+            std::memcpy(self->cur + 0x30, &report_stamp, sizeof report_stamp);
+            const auto stamp = static_cast<std::uint32_t>(sample.timestamp_us * 10u);
+            std::memcpy(self->cur + 0x34, &stamp, sizeof stamp);
+        }
     }
     // Delta over the full host-requested length; padding bytes never change.
     IHS_HIDDeviceReportAddDelta(device, self->prev, self->cur, self->report_len);
@@ -663,6 +763,7 @@ IHS_HIDDevice *provider_open_device(IHS_HIDProvider *, const char *path)
         return nullptr;
     auto *device = reinterpret_cast<Device *>(IHS_HIDDeviceCreate(&device_class));
     device->slot = slot;
+    device->generation = g_slots[slot].generation;
     slp::log("hid: host opened pad %d", slot);
     return &device->base;
 }

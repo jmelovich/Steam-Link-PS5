@@ -22,23 +22,17 @@ Tested on a PS5 **CFI-2015, firmware 13.20**, with etaHEN and ShadowMount+ 1.7be
 
 | | |
 | --- | --- |
-| **Video** | H.264, hardware decoded, up to 1080p60. Any stream resolution is scaled to fit, including when it changes mid-stream. |
+| **Video** | H.264, hardware decoded. 1080p60 by default; 1440p, 2160p and Native are selectable (experimental). Any stream resolution is scaled to fit, including when it changes mid-stream. |
 | **Audio** | Opus, stereo. |
-| **Controller** | DualSense over ScePad. Steam sees a genuine PS5 controller (VID `054C` / PID `0CE6`), so you get PlayStation glyphs and correct bindings. |
+| **Controller** | DualSense over ScePad. Steam sees a genuine PS5 controller (VID `054C` / PID `0CE6`), so you get PlayStation glyphs and correct bindings, plus rumble, lightbar and gyro. Each controller signed in to its own PS5 user (a guest is fine) is a separate pad, so local multiplayer works. |
 | **Pairing** | LAN discovery, PIN pairing, and the key is remembered. Auto-connects to the last PC. |
-| **In-stream** | Options + touchpad click opens the Steam menu. Hold both 1.5 s to quit the stream. |
+| **In-stream** | Options + touchpad click opens the Steam menu; hold both 1.5 s to quit the stream. Options + R3 is the Create button, which the console keeps for itself. |
 | **Smoothness** | A configurable frame buffer absorbs network jitter. |
 
 Implemented but **not verified** — wired up and expected to work, but nothing has confirmed
 them on hardware:
 
-- **Rumble and lightbar** — the commands reach the pad, but Steam's own *Identify controller*
-  test doesn't route to a streamed pad, so confirming this needs a game that uses rumble.
-- **Gyro and accelerometer** — sent in every input frame.
 - **HEVC** and **5.1 audio** — selectable, never exercised.
-- **More than one controller** — up to four pads are enumerated and forwarded, but **every
-  test so far has used a single connected controller.** Nothing with two or more pads has
-  been tried, so local multiplayer is entirely unverified.
 - **120 Hz output** — never run on a 120 Hz display. On a 60 Hz panel the console declines the
   mode and the app stays at 60, which is the intended fallback.
 
@@ -53,8 +47,8 @@ them on hardware:
 - **Keyboard and mouse** — no USB HID forwarding.
 - **HDR**.
 
-**Not possible:** using the touchpad as a trackpad. Remote Play gives the host no touchpad for
-a streamed controller. The touchpad *click* works as a normal bindable button.
+- **Touchpad as a trackpad** — the stream's controller report has room for one or two touch
+  points, but they aren't sent yet. The touchpad *click* works as a normal bindable button.
 
 ## What you need
 
@@ -100,12 +94,17 @@ Building it yourself instead? See [Building](#building).
 
 While streaming, **Options + touchpad click** opens the Steam menu (the PS button belongs to
 the console and can't be forwarded). Hold both for 1.5 seconds to leave the stream.
+**Options + R3** is the Create button, which the console also keeps for itself.
+
+Rumble needs it enabled on the PC: **Steam → Settings → Controller** → the game rumble option.
+After updating the app, restart Steam on the PC once so it re-reads the controller's
+capabilities (gyro shows up only then).
 
 Press Options on the launcher for settings:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| Resolution | 1080p | cap requested of the host: Native (the TV's resolution), 2160p, 1440p, 1080p or 720p, never above what the console outputs. Above 1080p is experimental and limited to 60 fps |
+| Resolution | 1080p | cap requested of the host: Native (the TV's resolution), 2160p, 1440p, 1080p or 720p. An explicit value is honoured even above the TV's (the console scales down). The host streams at most its own desktop resolution. Above 1080p is experimental and limited to 60 fps |
 | Bitrate cap | AUTO | advertises 100 Mbit so Steam's own bandwidth setting decides |
 | Quality | Fast | host encoder preset |
 | HEVC | Off | offer HEVC instead of H.264 (unverified) |
