@@ -22,6 +22,11 @@ void init();
 // The provider to hand to IHS_SessionHIDAddProvider for every session.
 IHS_HIDProvider *provider();
 
+// While streaming, every frame: about once a second, open pads for newly signed-in users,
+// drop pads of users who left, and tell the host when the set changed. Runs whether or not
+// any pad is open, so a pad connected mid-stream (or into a pad-less session) appears.
+void session_tick(IHS_Session *session);
+
 // Buttons as the pad reports them, for local chords and the launcher UI.
 struct LocalButtons
 {

@@ -601,24 +601,12 @@ int device_poll(IHS_HIDDevice *device)
         if (self->slot < 0 || self->slot >= MAX_PADS || g_slots[self->slot].generation != self->generation)
             return -1;
         handle = g_slots[self->slot].handle;
-        // Rescan users and connections about once a second, from whichever device polls
-        // first: tying it to pad 0 stopped all hotplug once pad 0 went away.
         const std::uint64_t now = now_us();
         if (self->rumble_until_us && now >= self->rumble_until_us && handle >= 0)
         {
             const std::uint8_t off[2] = {0, 0};
             scePadSetVibration(handle, off);
             self->rumble_until_us = 0;
-        }
-        if (now - g_last_scan_us > 1000000u)
-        {
-            g_last_scan_us = now;
-            scan_locked();
-            if (g_changed)
-            {
-                g_changed = false;
-                IHS_SessionHIDNotifyDeviceChange(IHS_HIDDeviceGetSession(device));
-            }
         }
     }
     const int read_rc = handle < 0 ? -1 : scePadReadState(handle, &sample);
@@ -866,6 +854,29 @@ void init()
     scan_locked();
     g_changed = false;
     g_last_scan_us = now_us();
+}
+
+void session_tick(IHS_Session *session)
+{
+    bool changed = false;
+    {
+        std::lock_guard lock{g_mutex};
+        const std::uint64_t now = now_us();
+        if (!g_ready || now - g_last_scan_us <= 1000000u)
+            return;
+        g_last_scan_us = now;
+        scan_locked();
+        changed = g_changed;
+        g_changed = false;
+    }
+    // Outside g_mutex: telling the host enumerates the pads again (provider_enumerate and
+    // provider_device_info take g_mutex), so doing it under the lock aborted the title the
+    // moment a pad connected mid-stream.
+    if (changed && session)
+    {
+        slp::log("hid: pads changed, telling the host");
+        IHS_SessionHIDNotifyDeviceChange(session);
+    }
 }
 
 IHS_HIDProvider *provider()

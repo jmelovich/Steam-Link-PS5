@@ -511,6 +511,7 @@ void draw_scene(ps5::demo::Canvas &canvas) noexcept
     if (mode == Mode::streaming)
     {
         stream_chord();
+        slp::hid::session_tick(status.session.load());
         draw_stream(canvas);
         return;
     }
