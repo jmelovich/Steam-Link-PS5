@@ -84,8 +84,8 @@ struct __attribute__((packed)) Report
     std::uint8_t version;
     std::int16_t gyro[3];
     std::int16_t accel[3];
-    std::int16_t touch[2];
-    std::uint8_t padding2[4];
+    std::int16_t touch[2];     // finger 0: x, y (flags 0x010)
+    std::int16_t touch2[2];    // finger 1: x, y (flags 0x100)
 };
 static_assert(sizeof(Report) == 48);
 
@@ -297,6 +297,24 @@ bool fill_report(Report &report, const Report &before, const PadSample &sample, 
     set(b & PAD_RIGHT, BTN_DRIGHT);
     set(guide, BTN_GUIDE); // the PS button belongs to the console; the chord stands in for Steam's
     report.buttons = buttons;
+    // Touchpad fingers as Valve's client sends them: the whole pad spans the s16 range,
+    // y pointing up; a lifted finger clears its flag and keeps its last position. The
+    // host derives both the whole-touchpad source and the left/right halves from this.
+    std::int16_t *const fingers[2] = {report.touch, report.touch2};
+    constexpr std::uint32_t finger_flags[2] = {0x010, 0x100};
+    for (int i = 0; i < 2; ++i)
+    {
+        if (i < sample.touch_count)
+        {
+            const float fx = std::fmin(std::fmax(sample.touches[i].x / 1919.f, 0.f), 1.f);
+            const float fy = std::fmin(std::fmax(sample.touches[i].y / 1079.f, 0.f), 1.f);
+            fingers[i][0] = static_cast<std::int16_t>(fx * 65535.f - 32768.f);
+            fingers[i][1] = static_cast<std::int16_t>((1.f - fy) * 65535.f - 32768.f);
+            report.flags |= finger_flags[i];
+        }
+        else
+            report.flags &= ~finger_flags[i];
+    }
     if (sensors)
     {
         // ScePad: acceleration in g, angular velocity in rad/s. The wire wants m/s^2
@@ -505,8 +523,9 @@ int device_get_feature_report(IHS_HIDDevice *device, const std::uint8_t *report_
         caps.controller_type = 45; // k_ControllerTypePS5Controller: PlayStation glyphs on the host
         caps.player_index = static_cast<std::uint8_t>(self->slot);
         // ihslib's device-info caps (sticks, buttons, triggers, rumble, LED) plus gyro and
-        // accelerometer (0x00040800), the bits Valve's client adds when SDL reports a gyro.
-        caps.caps = 0x008343ffu | 0x00040800u;
+        // accelerometer (0x00040800), the bits Valve's client adds when SDL reports a gyro,
+        // and the touchpad (0x02001000), which it adds for a PS4 or PS5 pad.
+        caps.caps = 0x008343ffu | 0x00040800u | 0x02001000u;
         // Not a HIDAPI-backed device. ihslib's SDL provider only reports hid=true when
         // SDL opened the pad through hidapi; claiming it made the host treat us as a raw
         // native DualSense and request 73-byte reports it then could not parse from our
@@ -704,10 +723,13 @@ int device_poll(IHS_HIDDevice *device)
         // The host's 73-byte (V3) report carries a report timestamp in microseconds at 0x30,
         // which must change from report to report, and the IMU sample time in 100 ns units
         // at 0x34, which Steam uses for gyro timing.
-        if (self->sensors && self->report_len >= 0x38)
+        if (self->report_len >= 0x38)
         {
             const auto report_stamp = static_cast<std::uint32_t>(t);
             std::memcpy(self->cur + 0x30, &report_stamp, sizeof report_stamp);
+        }
+        if (self->sensors && self->report_len >= 0x38)
+        {
             const auto stamp = static_cast<std::uint32_t>(sample.timestamp_us * 10u);
             std::memcpy(self->cur + 0x34, &stamp, sizeof stamp);
         }

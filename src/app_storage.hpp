@@ -35,8 +35,8 @@ void host_key_save(std::uint64_t host_client_id, const std::uint8_t key[32]);
 // User settings, a key=value file under the data directory.
 struct Settings
 {
-    std::uint32_t max_height = 1080;   // 720, 1080, 1440, 2160, or 0 = NATIVE (the display's size):
-                                       // the most asked of the host, clamped to the display
+    std::uint32_t max_height = 0;      // 0 = NATIVE (the display's size), or 720, 1080, 1440,
+                                       // 2160: the most asked of the host
     bool hevc = false;                 // offer HEVC to the host
     std::uint32_t audio_channels = 2;  // 2 or 6
     std::uint64_t last_host = 0;       // client id of the PC streamed from last
