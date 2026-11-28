@@ -140,6 +140,8 @@ struct Device
     std::size_t report_len; // bytes the host wants per report (>= sizeof(Report))
     std::uint32_t generation; // the slot's generation when the host opened this device
     bool sensors;
+    std::uint64_t full_report_us; // when the host was last sent the pad's whole state
+    std::uint32_t read_failures; // consecutive failed scePadReadState calls
     std::uint64_t rumble_until_us; // stop the motors at this time (0 = not rumbling)
     std::uint16_t opcodes_seen;    // host write opcodes 0x00..0x0f logged once each
     // Options + touchpad-click chord: a tap sends Steam's Guide (Steam) button; a 1.5 s
@@ -396,6 +398,8 @@ void device_opened(IHS_HIDDevice *device)
     self->create_down = false;
     self->create_latched = false;
     self->started = false;
+    self->read_failures = 0;
+    self->full_report_us = 0;
 }
 
 void device_close(IHS_HIDDevice *device)
@@ -598,6 +602,7 @@ int device_start_input_reports(IHS_HIDDevice *device, std::size_t length)
     slp::log("hid: host wants input reports of %zu bytes from pad %d; sending %zu", length, self->slot,
              self->report_len);
     self->started = true;
+    self->full_report_us = now_us();
     IHS_HIDDeviceReportAddFull(device, self->cur, self->report_len);
     std::memcpy(self->prev, self->cur, kMaxReport);
     return 0;
@@ -638,7 +643,18 @@ int device_poll(IHS_HIDDevice *device)
     }
     const int read_rc = handle < 0 ? -1 : scePadReadState(handle, &sample);
     if (read_rc < 0)
-        return -1;
+    {
+        // Returning <0 makes the host close the pad for good (until the next restart), so
+        // ride out a transient read error: ~0.5 s of consecutive failures before giving up.
+        if (++self->read_failures == 1)
+            slp::log("hid: pad %d read failed 0x%x", self->slot, static_cast<unsigned>(read_rc));
+        return self->read_failures > 60 ? -1 : 0;
+    }
+    if (self->read_failures)
+    {
+        slp::log("hid: pad %d read recovered after %u failures", self->slot, self->read_failures);
+        self->read_failures = 0;
+    }
     if (!sample.connected)
         return 0;
     if (self->slot == 0)
@@ -653,6 +669,7 @@ int device_poll(IHS_HIDDevice *device)
     }
     if (intercepted)
         return 0;
+    bool resync = false;
     // ---- Options + touchpad-click chord ---------------------------------------------
     // Tap: send Steam's Guide button (opens the Steam / Big Picture menu). Hold 1.5 s:
     // leave the stream (stream_chord in main.cpp reads g_primary_buttons, the raw bits
@@ -741,7 +758,13 @@ int device_poll(IHS_HIDDevice *device)
             self->options_forwarding = false;
         }
         const bool guide = t < self->guide_until_us;
-        if (!fill_report(cur_report(self), prev_report(self), sample, self->sensors, guide, create))
+        const bool changed = fill_report(cur_report(self), prev_report(self), sample, self->sensors, guide, create);
+        // Input goes over a reliable channel that gives up on a packet after ~200 ms. A delta
+        // lost that way leaves the host's copy of the pad stale (a stuck stick or button, or
+        // input ignored) until it asks for a full report, which may take a while. So, once a
+        // second, send the whole state whether or not anything moved.
+        resync = self->started && t - self->full_report_us >= 1000000u;
+        if (!changed && !resync)
             return 0;
         // The host's 73-byte (V3) report carries a report timestamp in microseconds at 0x30,
         // which must change from report to report, and the IMU sample time in 100 ns units
@@ -769,7 +792,13 @@ int device_poll(IHS_HIDDevice *device)
         return 0;
     }
     // Delta over the full host-requested length; padding bytes never change.
-    IHS_HIDDeviceReportAddDelta(device, self->prev, self->cur, self->report_len);
+    if (resync)
+    {
+        self->full_report_us = now_us();
+        IHS_HIDDeviceReportAddFull(device, self->cur, self->report_len);
+    }
+    else
+        IHS_HIDDeviceReportAddDelta(device, self->prev, self->cur, self->report_len);
     ++self->reports;
     // One line per pad every 30 s while it sends: a pad that stops sending (or sends a stuck
     // state) is visible in the log instead of only on the host.

@@ -703,6 +703,50 @@ void Canvas::blit_scaled(const std::uint32_t *source, unsigned source_width, uns
               ((dst_y + out_h + 3) >> 2) - first_quad_row, 1});
 }
 
+void Canvas::blend(const std::uint32_t *source, unsigned source_width, unsigned source_height,
+                   int x, int y) noexcept
+{
+    if (source == nullptr)
+        return;
+    const int left = x < 0 ? 0 : x, top = y < 0 ? 0 : y;
+    const int right = x + static_cast<int>(source_width) > static_cast<int>(width_)
+                          ? static_cast<int>(width_)
+                          : x + static_cast<int>(source_width);
+    const int bottom = y + static_cast<int>(source_height) > static_cast<int>(height_)
+                           ? static_cast<int>(height_)
+                           : y + static_cast<int>(source_height);
+    if (left >= right || top >= bottom)
+        return;
+    mark(static_cast<unsigned>(left), static_cast<unsigned>(top), static_cast<unsigned>(right - left),
+         static_cast<unsigned>(bottom - top));
+    auto *bytes = reinterpret_cast<std::uint8_t *>(pixels_);
+    for (int row = top; row < bottom; ++row)
+        for (int column = left; column < right; ++column)
+        {
+            const std::uint32_t pixel =
+                source[static_cast<unsigned>(row - y) * source_width + static_cast<unsigned>(column - x)];
+            const std::uint32_t alpha = pixel >> 24;
+            if (alpha == 0)
+                continue;
+            auto *dst = reinterpret_cast<std::uint32_t *>(
+                bytes + tiled_byte_offset(static_cast<unsigned>(column), static_cast<unsigned>(row),
+                                          blocks_per_row_));
+            if (alpha == 255)
+            {
+                *dst = pixel;
+                continue;
+            }
+            const std::uint32_t below = *dst;
+            std::uint32_t out = 0xff000000u;
+            for (unsigned shift = 0; shift < 24; shift += 8)
+            {
+                const std::uint32_t a = (pixel >> shift) & 0xffu, b = (below >> shift) & 0xffu;
+                out |= ((a * alpha + b * (255 - alpha)) / 255) << shift;
+            }
+            *dst = out;
+        }
+}
+
 void read_asset_text(const char *path, std::span<char> destination,
                      std::string_view fallback) noexcept
 {

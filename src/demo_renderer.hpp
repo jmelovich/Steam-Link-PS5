@@ -73,6 +73,10 @@ class Canvas final
     // Used to fill the screen from a stream of any resolution.
     void blit_scaled(const std::uint32_t *source, unsigned source_width, unsigned source_height,
                      unsigned dst_x, unsigned dst_y, unsigned dst_width, unsigned dst_height) noexcept;
+    // Alpha-blend a block of RGBA pixels over the frame with its top-left at (x, y); parts
+    // outside the frame are clipped. For the host's mouse cursor.
+    void blend(const std::uint32_t *source, unsigned source_width, unsigned source_height,
+               int x, int y) noexcept;
     // Which frame buffer this canvas draws into; stable across frames.
     const void *identity() const noexcept
     {

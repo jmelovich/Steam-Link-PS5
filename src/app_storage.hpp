@@ -40,6 +40,7 @@ struct Settings
     bool hevc = false;                 // offer HEVC to the host
     std::uint32_t audio_channels = 2;  // 2 or 6
     std::uint64_t last_host = 0;       // client id of the PC streamed from last
+    bool show_cursor = true;           // draw the PC's mouse cursor over the stream
     bool auto_connect = true;          // connect to last_host without asking
     std::uint32_t bitrate_kbps = 0;    // cap asked of the host in kbit/s; 0 = AUTO (let Steam/host decide)
     std::uint32_t quality = 1;         // 0 balanced, 1 fast, 2 beautiful

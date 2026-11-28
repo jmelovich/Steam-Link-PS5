@@ -30,10 +30,12 @@ extern "C"
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <map>
 #include <mutex>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <string>
+#include <vector>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -181,7 +183,7 @@ void launcher_input()
     case Mode::settings:
     {
         slp::Settings &settings = slp::settings();
-        if (slp::hid::pressed(now.down, before.down) && status.settings_cursor < 5)
+        if (slp::hid::pressed(now.down, before.down) && status.settings_cursor < 6)
             ++status.settings_cursor;
         if (slp::hid::pressed(now.up, before.up) && status.settings_cursor > 0)
             --status.settings_cursor;
@@ -221,6 +223,7 @@ void launcher_input()
             case 3: settings.hevc = !settings.hevc; break;
             case 4: settings.auto_connect = !settings.auto_connect; break;
             case 5: settings.jitter_frames = (settings.jitter_frames + (forward ? 1 : 4)) % 5; break;
+            case 6: settings.show_cursor = !settings.show_cursor; break;
             }
         }
         if (slp::hid::pressed(now.circle, before.circle) || slp::hid::pressed(now.options, before.options))
@@ -303,6 +306,41 @@ void auto_connect_tick()
     }
 }
 
+// ---- the host's mouse cursor ----------------------------------------------------
+// The host streams the desktop without its cursor and sends the cursor image and position
+// separately (as the official clients do), so the cursor is drawn over the picture here.
+struct CursorImage
+{
+    int width = 0, height = 0, hot_x = 0, hot_y = 0;
+    std::vector<std::uint32_t> rgba;
+};
+
+std::mutex g_cursor_mutex;
+std::map<std::uint64_t, CursorImage> g_cursors;
+std::uint64_t g_cursor_id = 0;
+float g_cursor_x = 0.f, g_cursor_y = 0.f;
+bool g_cursor_visible = false;
+std::atomic<std::uint32_t> g_cursor_version{0}; // bumped on any change, so the picture is redrawn
+
+// Draw the cursor over the picture rectangle. Returns the cursor version it drew.
+std::uint32_t draw_cursor(ps5::demo::Canvas &canvas, unsigned dst_x, unsigned dst_y, unsigned dst_w,
+                          unsigned dst_h) noexcept
+{
+    std::lock_guard lock{g_cursor_mutex};
+    const std::uint32_t version = g_cursor_version.load();
+    if (!g_cursor_visible || !slp::settings().show_cursor)
+        return version;
+    const auto found = g_cursors.find(g_cursor_id);
+    if (found == g_cursors.end() || found->second.rgba.empty())
+        return version;
+    const CursorImage &image = found->second;
+    const int x = static_cast<int>(dst_x + g_cursor_x * static_cast<float>(dst_w)) - image.hot_x;
+    const int y = static_cast<int>(dst_y + g_cursor_y * static_cast<float>(dst_h)) - image.hot_y;
+    canvas.blend(image.rgba.data(), static_cast<unsigned>(image.width), static_cast<unsigned>(image.height),
+                 x, y);
+    return version;
+}
+
 // ---- drawing ------------------------------------------------------------------
 
 void draw_stream(ps5::demo::Canvas &canvas) noexcept
@@ -347,6 +385,7 @@ void draw_stream(ps5::demo::Canvas &canvas) noexcept
         static std::uint64_t drawn[k_slots] = {};
         static const void *drawn_for[k_slots] = {};
         static unsigned drawn_w[k_slots] = {}, drawn_h[k_slots] = {};
+        static std::uint32_t drawn_cursor[k_slots] = {};
         const void *id = canvas.identity();
         int i = 0;
         while (i < k_slots - 1 && drawn_for[i] != id && drawn_for[i] != nullptr)
@@ -362,11 +401,13 @@ void draw_stream(ps5::demo::Canvas &canvas) noexcept
             drawn_w[i] = dst_w;
             drawn_h[i] = dst_h;
         }
-        if (drawn[i] != frame.serial)
+        // A moved or changed cursor also needs the picture drawn again, to erase the old one.
+        if (drawn[i] != frame.serial || drawn_cursor[i] != g_cursor_version.load())
         {
             const slp::timing::Scope timing{slp::timing::blit};
             canvas.blit_scaled(frame.rgba, frame.width, frame.height, dst_x, dst_y, dst_w, dst_h);
             drawn[i] = frame.serial;
+            drawn_cursor[i] = draw_cursor(canvas, dst_x, dst_y, dst_w, dst_h);
         }
         slp::video::release(frame);
     }
@@ -443,15 +484,16 @@ void draw_settings(ps5::demo::Canvas &canvas) noexcept
         std::snprintf(resolution, sizeof resolution, "%uP (DISPLAY %uP)", settings.max_height, display.height);
     else
         std::snprintf(resolution, sizeof resolution, "%uP", settings.max_height);
-    const char *rows[6][2] = {
+    const char *rows[7][2] = {
         {"RESOLUTION", resolution},
         {"BITRATE CAP", bitrate},
         {"QUALITY", settings.quality == 1 ? "FAST" : settings.quality == 2 ? "BEAUTIFUL" : "BALANCED"},
         {"HEVC", settings.hevc ? "ON" : "OFF"},
         {"AUTO CONNECT TO LAST PC", settings.auto_connect ? "ON" : "OFF"},
         {"SMOOTHING BUFFER", jitter},
+        {"SHOW PC MOUSE CURSOR", settings.show_cursor ? "ON" : "OFF"},
     };
-    for (int i = 0; i < 6; ++i)
+    for (int i = 0; i < 7; ++i)
     {
         const unsigned y = 330 + static_cast<unsigned>(i) * 90;
         if (i == status.settings_cursor)
@@ -871,9 +913,70 @@ void on_session_disconnected(IHS_Session *, void *)
     set_mode(Mode::launcher);
 }
 
-bool set_cursor(IHS_Session *, std::uint64_t, void *)
+// Selects the cursor shape. Returning false makes ihslib ask the host for an image we lack.
+bool set_cursor(IHS_Session *, std::uint64_t cursor_id, void *)
 {
+    std::lock_guard lock{g_cursor_mutex};
+    g_cursor_id = cursor_id;
+    ++g_cursor_version;
+    return g_cursors.count(cursor_id) != 0;
+}
+
+bool delete_cursor(IHS_Session *, std::uint64_t cursor_id, void *)
+{
+    std::lock_guard lock{g_cursor_mutex};
+    g_cursors.erase(cursor_id);
+    ++g_cursor_version;
     return true;
+}
+
+void cursor_image(IHS_Session *, const IHS_StreamInputCursorImage *image, void *)
+{
+    if (image->width <= 0 || image->height <= 0 || image->width > 256 || image->height > 256)
+        return;
+    const std::size_t pixels = static_cast<std::size_t>(image->width) * static_cast<std::size_t>(image->height);
+    if (image->image == nullptr || image->imageLen < pixels * 4)
+    {
+        slp::log("cursor: image %llu is %zu bytes, expected %zu (%dx%d); not drawn",
+                 static_cast<unsigned long long>(image->cursorId), image->imageLen, pixels * 4, image->width,
+                 image->height);
+        return;
+    }
+    CursorImage out;
+    out.width = image->width;
+    out.height = image->height;
+    out.hot_x = image->hotX;
+    out.hot_y = image->hotY;
+    out.rgba.resize(pixels);
+    // The host sends BGRA bytes; the frame buffer wants RGBA.
+    for (std::size_t i = 0; i < pixels; ++i)
+    {
+        const std::uint8_t *p = image->image + i * 4;
+        out.rgba[i] = static_cast<std::uint32_t>(p[2]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+                      (static_cast<std::uint32_t>(p[0]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+    }
+    slp::log("cursor: image %llu %dx%d hot %d,%d first pixel bytes %02x %02x %02x %02x",
+             static_cast<unsigned long long>(image->cursorId), image->width, image->height, image->hotX,
+             image->hotY, image->image[0], image->image[1], image->image[2], image->image[3]);
+    std::lock_guard lock{g_cursor_mutex};
+    g_cursors[image->cursorId] = std::move(out);
+    ++g_cursor_version;
+}
+
+void show_cursor(IHS_Session *, float x, float y, void *)
+{
+    std::lock_guard lock{g_cursor_mutex};
+    g_cursor_x = x < 0.f ? 0.f : (x > 1.f ? 1.f : x);
+    g_cursor_y = y < 0.f ? 0.f : (y > 1.f ? 1.f : y);
+    g_cursor_visible = true;
+    ++g_cursor_version;
+}
+
+void hide_cursor(IHS_Session *, void *)
+{
+    std::lock_guard lock{g_cursor_mutex};
+    g_cursor_visible = false;
+    ++g_cursor_version;
 }
 
 // Progress every 5 s while the session runs, so the log tells the story.
@@ -952,6 +1055,10 @@ void run_session(ClientFlow &flow)
     audio_callbacks.stop = on_audio_stop;
     IHS_StreamInputCallbacks input_callbacks{};
     input_callbacks.setCursor = set_cursor;
+    input_callbacks.deleteCursor = delete_cursor;
+    input_callbacks.cursorImage = cursor_image;
+    input_callbacks.showCursor = show_cursor;
+    input_callbacks.hideCursor = hide_cursor;
     IHS_SessionSetSessionCallbacks(session, &session_callbacks, nullptr);
     IHS_SessionSetVideoCallbacks(session, &video_callbacks, nullptr);
     IHS_SessionSetAudioCallbacks(session, &audio_callbacks, nullptr);
